@@ -24,6 +24,10 @@ from unittest import mock
 from urllib.parse import quote
 
 import claude_parser as claude
+import codex_parser as codex
+import cursor_parser as cursor
+import opencode_parser as opencode
+import catalog
 import server
 from tests.fixture_builders import (
     _write_fixture_session,
@@ -580,6 +584,21 @@ class CaptureScenarios(CaptureTestCase):
         with mock.patch.object(v.time, "time", return_value=self.now + 3600):
             self.assertFalse(self.reader.status()["running"])
 
+    def test_a_long_lived_reader_rereads_the_index_after_the_recheck_interval(self):
+        path = self.session()
+        self.capturer.start()
+        reader = self.reader  # one reader for the whole test, as the viewer holds
+        clock = [1000.0]
+        with mock.patch.object(v.time, "monotonic", side_effect=lambda: clock[0]):
+            key = reader.key_for_path(str(path))
+            self.assertEqual(reader.badge(key)["flags"], [])
+            self.capturer._flag(key, "some_future_flag", {})
+            self.capturer._write_index()
+            # Within the interval the last look at the index still answers.
+            self.assertEqual(reader.badge(key)["flags"], [])
+            clock[0] += v.INDEX_RECHECK_SECONDS
+            self.assertEqual(reader.badge(key)["flags"], ["some_future_flag"])
+
     def test_reader_reports_what_the_daemon_recorded(self):
         path = self.session()
         self.capturer.start()
@@ -604,10 +623,18 @@ class ViewerIntegration(CaptureTestCase):
 
     def setUp(self):
         super().setUp()
-        self._old_projects = claude.PROJECTS_DIR
+        self._old_sources = (claude.PROJECTS_DIR, codex.CODEX_HOME,
+                             (cursor.DB_PATH, cursor.PROJECTS_DIR, cursor.CHATS_DIR),
+                             opencode.DB_PATH)
+        # Every source, not just Claude: otherwise the viewer lists (and
+        # search loads) the real ~/.codex, Cursor, and opencode sessions.
         claude.configure(self.projects)
+        codex.configure(self.tmp / "home" / ".codex")
+        cursor.configure(self.tmp / "cursor-db", projects_dir=self.tmp / "cursor-projects",
+                         chats_dir=self.tmp / "cursor-chats")
+        opencode.configure(self.tmp / "opencode" / "opencode.db")
         self._old_files = patch_server_files(server, self.tmp)
-        self._old_mica = server.MICA
+        self._old_mica = catalog.MICA
         self.live = _write_fixture_session(self.projects, "aaaaaaaa-0000-4000-8000-000000000001", "live prompt")
         self.doomed = _write_fixture_session(self.projects, "aaaaaaaa-0000-4000-8000-000000000002", "doomed prompt")
         self.cut = _write_fixture_session(self.projects, "aaaaaaaa-0000-4000-8000-000000000003", "cut prompt",
@@ -616,14 +643,18 @@ class ViewerIntegration(CaptureTestCase):
         self.doomed.unlink()
         self.cut.write_text(self.cut.read_text().splitlines(True)[0])
         self.tick(n=2)
-        server.configure_mica(self.store_dir)
+        catalog.configure_mica(self.store_dir)
         self.httpd, self.port, self.thread = start_http_server(server.Handler)
 
     def tearDown(self):
         stop_http_server(self.httpd, self.thread)
-        server.MICA = self._old_mica
+        catalog.MICA = self._old_mica
         restore_server_files(server, self._old_files)
-        claude.configure(self._old_projects)
+        projects, codex_home, (cursor_db, cursor_projects, cursor_chats), opencode_db = self._old_sources
+        claude.configure(projects)
+        codex.configure(codex_home)
+        cursor.configure(cursor_db, projects_dir=cursor_projects, chats_dir=cursor_chats)
+        opencode.configure(opencode_db)
         super().tearDown()
 
     def get_json(self, path):
@@ -700,7 +731,7 @@ class ViewerIntegration(CaptureTestCase):
                              {"cleanupPeriodDays", "showThinkingSummaries", "model_reasoning_summary"})
             settings.write_text(json.dumps({"cleanupPeriodDays": 10000, "showThinkingSummaries": True}))
             config.write_text('model_reasoning_summary = "detailed"\n')
-            server.configure_mica(self.store_dir, enabled=False)
+            catalog.configure_mica(self.store_dir, enabled=False)
             status, body = self.get_json("/api/sessions")
             self.assertEqual(status, 200)
             self.assertEqual(body["setup"]["issues"], [])
@@ -753,7 +784,7 @@ class ViewerIntegration(CaptureTestCase):
         self.assertTrue(all("bad capture" in s["mica"]["error"] for s in copies))
 
     def test_store_read_failures_are_reported(self):
-        with mock.patch.object(server.MICA, "badge", side_effect=OSError("store vanished")):
+        with mock.patch.object(catalog.MICA, "badge", side_effect=OSError("store vanished")):
             status, body = self.get_json("/api/sessions")
         self.assertEqual(status, 200)
         self.assertIn("store vanished", body["mica"]["error"])
@@ -761,7 +792,7 @@ class ViewerIntegration(CaptureTestCase):
         self.assertNotIn("error", body["mica"])
 
     def test_disabled_mica_changes_nothing(self):
-        server.configure_mica(self.store_dir, enabled=False)
+        catalog.configure_mica(self.store_dir, enabled=False)
         _s, body = self.get_json("/api/sessions")
         self.assertEqual(body["mica"], {"enabled": False})
         self.assertFalse(any("mica" in s for s in body["sessions"]))
@@ -769,8 +800,8 @@ class ViewerIntegration(CaptureTestCase):
         self.assertEqual(result["state"], "disabled")
 
     def test_missing_store_directory_is_off(self):
-        server.configure_mica(self.tmp / "no-such-mica")
-        self.assertIsNone(server.MICA)
+        catalog.configure_mica(self.tmp / "no-such-mica")
+        self.assertIsNone(catalog.MICA)
 
 
 class InstallerPlan(unittest.TestCase):

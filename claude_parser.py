@@ -14,10 +14,7 @@ directory other than the default ~/.claude/projects.
 from __future__ import annotations
 
 import json
-import multiprocessing
-import os
 import re
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import common
@@ -44,11 +41,87 @@ _IGNORED_RECORD_TYPES = frozenset({
     "mode",                 # mode-change notices (plan/normal/…)
     "queue-operation",      # queued-prompt bookkeeping; content re-enters as
                             # attachments/user turns when dequeued
+    "session-owner",        # account/org UUIDs stamped on the session
     "summary",              # legacy compact-summary title pointers
+    "tools-used",           # list of tool names used so far; the tool_use
+                            # blocks already render each call
+    # A log of each raw API request: per-call params plus the hash list of
+    # the messages sent, and those messages as content-addressed blobs. The
+    # messages duplicate the user/assistant records, and the useful params
+    # (model, effort, speed) are on assistant records too. Only the system
+    # prompt (shape records) and the environment block (a system-role blob)
+    # are read from it, by _system_prompt_events().
+    "api-request", "api-request-blob", "api-request-shape",
     # consumed earlier in the loop:
     "agent-name", "ai-title", "custom-title", "last-prompt",
     "permission-mode", "pr-link", "file-history-snapshot",
 })
+
+_API_REQUEST_LINE = '{"type":"api-request"'
+# Only flat string fields (sessionId, hash, …) may come before "message", so
+# the role matched is the blob's own and never text nested inside it.
+_API_NON_SYSTEM_BLOB = re.compile(
+    r'^\{"type":"api-request-blob"(?:,"\w+":"[^"\\]*")*,'
+    r'"message":\{"role":"(?:user|assistant|tool)"[,}]'
+)
+
+
+def _skip_line(line: str) -> bool:
+    """Drop api-request params and non-system message blobs before json.loads.
+
+    They can be a third or more of a transcript's bytes. Recognize only the
+    non-system message prefix Claude Code writes. An unfamiliar layout must
+    reach json.loads so a system message can never be lost to this fast path.
+    """
+    if line.startswith(_API_REQUEST_LINE):
+        return True
+    return _API_NON_SYSTEM_BLOB.match(line) is not None
+
+
+def _iter_records(path: Path):
+    return common.iter_jsonl(path, skip_line=_skip_line)
+
+
+def _system_prompt_events(records: list) -> list[dict]:
+    """The system prompt Claude Code sent, as `instructions` events.
+
+    Read from its API-request log, so transcripts written before Claude Code
+    logged requests have none. One event per distinct prompt version (text
+    plus tool list), and one for the environment block (cwd, platform, …),
+    which is the first `# Environment` system message sent.
+    """
+    versions: list[dict] = []
+    environment = None
+    last = None
+    for rec in records:
+        t = rec.get("type")
+        if t == "api-request-shape":
+            shape = rec.get("shape") or {}
+            system = shape.get("system")
+            text = system if isinstance(system, str) else common.content_text(system)
+            tools = [
+                tool["name"] for tool in shape.get("tools") or []
+                if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+            ]
+            if (text, tools) == last or not (text or tools):
+                continue
+            last = (text, tools)
+            if tools:
+                text += f"\n\n— Tools ({len(tools)}): " + ", ".join(tools)
+            label = "System prompt" if not versions else "System prompt (updated)"
+            versions.append({"kind": "instructions", "ts": rec.get("timestamp"),
+                             "role": "system", "label": label, "text": text})
+        elif t == "api-request-blob" and environment is None:
+            message = rec.get("message") or {}
+            text = common.content_text(message.get("content")) if message.get("role") == "system" else ""
+            if text.startswith("# Environment\n"):
+                environment = {"kind": "instructions", "ts": None,
+                               "role": "system", "label": "Environment", "text": text}
+    if environment:
+        if versions:
+            environment["ts"] = versions[0]["ts"]
+        versions.insert(1, environment)
+    return versions
 
 
 def configure(projects_dir: Path) -> None:
@@ -56,6 +129,7 @@ def configure(projects_dir: Path) -> None:
     global PROJECTS_DIR
     PROJECTS_DIR = Path(projects_dir).expanduser()
     SUMMARY_CACHE.clear()
+    _SUMMARIES.clear()
     _AGENT_CALLS_CACHE.clear()
 
 
@@ -142,19 +216,26 @@ def _synthetic_user_notice(text) -> dict | None:
     return {"label": label, "text": text.strip()}
 
 
+def _title_text(rec: dict) -> str:
+    """The session title this record would give as the first real user
+    prompt (skipping tool results and command noise), or ""."""
+    if rec.get("type") != "user" or rec.get("isSidechain") or rec.get("isMeta"):
+        return ""
+    text = _user_record_text(rec)
+    if not text or _synthetic_user_notice(text):
+        return ""
+    text = " ".join(re.sub(r"<[^>]+>", " ", text).split())
+    return common.short_title(text) if text else ""
+
+
 def _first_user_text(records: list[dict]) -> str:
     """First real user prompt text (skip tool results / command noise)."""
-    for rec in records:
-        if rec.get("type") != "user" or rec.get("isSidechain") or rec.get("isMeta"):
-            continue
-        text = _user_record_text(rec)
-        if not text or _synthetic_user_notice(text):
-            continue
-        text = re.sub(r"<[^>]+>", " ", text)
-        text = " ".join(text.split())
-        if text:
-            return common.short_title(text)
-    return ""
+    return next((t for t in map(_title_text, records) if t), "")
+
+
+def _subagent_prompt_text(rec: dict) -> str:
+    """This record's prompt if it's a user message, single-spaced, or ""."""
+    return " ".join(_user_record_text(rec).split()) if rec.get("type") == "user" else ""
 
 
 def _subagent_first_user_text(records: list[dict]) -> str:
@@ -163,13 +244,7 @@ def _subagent_first_user_text(records: list[dict]) -> str:
     Returns the full text (used both for the title and for matching the prompt
     back to its spawning Task/Agent call).
     """
-    for rec in records:
-        if rec.get("type") != "user":
-            continue
-        text = " ".join(_user_record_text(rec).split())
-        if text:
-            return text
-    return ""
+    return next((t for t in map(_subagent_prompt_text, records) if t), "")
 
 
 def _subagent_parent(path: Path):
@@ -201,7 +276,7 @@ def _agent_calls(parent_path: Path) -> list[dict]:
     if cached and cached[0] == mtime:
         return cached[1]
     calls = []
-    for rec in common.iter_jsonl(parent_path):
+    for rec in _iter_records(parent_path):
         content = (rec.get("message") or {}).get("content")
         if not isinstance(content, list):
             continue
@@ -219,7 +294,7 @@ def _agent_calls(parent_path: Path) -> list[dict]:
     return calls
 
 
-def _subagent_meta(path: Path, records: list[dict]) -> dict | None:
+def _subagent_meta(path: Path, first_text: str) -> dict | None:
     """Build the sub-agent fields (title, parent linkage) for one transcript.
 
     Returns None when `path` is not a sub-agent file. The opening prompt is
@@ -231,7 +306,6 @@ def _subagent_meta(path: Path, records: list[dict]) -> dict | None:
     if not sub:
         return None
     parent_id, parent_file = sub
-    first_text = _subagent_first_user_text(records)
     description = subagent_type = ""
     for call in _agent_calls(parent_file):
         # Normalise both sides the same way: first_text has its whitespace
@@ -253,38 +327,117 @@ def _subagent_meta(path: Path, records: list[dict]) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# Sidebar summaries (cached by file identity; cold scans use a process pool)
+# Sidebar summaries (cached by file identity; a changed file is read only from
+# where the last read stopped; large cold batches go to worker processes)
 # ---------------------------------------------------------------------------
-def _summary_worker(path_str: str) -> tuple[str, int, int, dict | None]:
-    """Parse one Claude transcript in an isolated cold-scan worker."""
-    path = Path(path_str)
-    identity = common.file_identity(path)
-    if identity is None:
-        return path_str, 0, 0, None
-    try:
-        summary = _session_summary_uncached(path)
-    except (OSError, ValueError):
-        return path_str, identity[0], identity[1], None
-    return path_str, identity[0], identity[1], summary
+class _SummaryState:
+    """A Claude summary built one record at a time (see common.JsonlAccumulators)."""
+
+    def __init__(self):
+        self.ai_title = self.claude_title = self.agent_name = ""
+        self.cwd = self.git_branch = self.version = ""
+        self.first_ts = self.last_ts = None
+        self.n_user = self.n_assistant = self.n_tool = self.n_records = 0
+        self.sidechain_users = 0  # user prompts only a sub-agent's own count includes
+        self.models: set[str] = set()
+        self.title = ""            # first real user prompt
+        self.subagent_prompt = ""  # first user prompt, for a sub-agent transcript
+
+    def feed(self, rec: dict) -> None:
+        self.n_records += 1
+        t = rec.get("type")
+        if t == "ai-title" and rec.get("aiTitle"):
+            self.ai_title = rec["aiTitle"]
+        elif t == "custom-title" and rec.get("customTitle"):
+            self.claude_title = rec["customTitle"]
+        elif t == "agent-name" and rec.get("agentName"):
+            self.agent_name = rec["agentName"]
+        if rec.get("cwd"):
+            self.cwd = rec["cwd"]
+        if rec.get("gitBranch"):
+            self.git_branch = rec["gitBranch"]
+        if rec.get("version"):
+            self.version = rec["version"]
+        ts = rec.get("timestamp")
+        if ts:
+            self.first_ts = self.first_ts or ts
+            self.last_ts = ts
+        if t == "user" and not rec.get("isMeta"):
+            # Skip system-injected wrappers so the count matches the user outline.
+            text = _user_record_text(rec)
+            if text and not _synthetic_user_notice(text):
+                if rec.get("isSidechain"):
+                    self.sidechain_users += 1
+                else:
+                    self.n_user += 1
+        if t == "attachment" and not rec.get("isSidechain"):
+            att = rec.get("attachment", {})
+            if (
+                att.get("type") == "queued_command"
+                and att.get("prompt")
+                and not _synthetic_user_notice(att["prompt"])
+            ):
+                self.n_user += 1
+        if t == "assistant":
+            msg = rec.get("message", {})
+            if msg.get("model"):
+                self.models.add(msg["model"])
+            for b in msg.get("content", []) or []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    self.n_tool += 1
+            self.n_assistant += 1
+        if not self.title:
+            self.title = _title_text(rec)
+        if not self.subagent_prompt:
+            self.subagent_prompt = _subagent_prompt_text(rec)
 
 
-def _prefill_summaries(files: list[Path]) -> None:
-    """Populate stale summaries, using processes only for a large cold batch."""
-    stale = []
-    for path in files:
-        identity = common.file_identity(path)
-        if identity is not None and SUMMARY_CACHE.get(str(path), identity) is None:
-            stale.append(str(path))
-    if len(stale) < _PARALLEL_SCAN_THRESHOLD or (os.cpu_count() or 1) < 2:
-        return
-    try:
-        context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1, 8), mp_context=context) as pool:
-            for key, mtime, size, summary in pool.map(_summary_worker, stale, chunksize=8):
-                if summary is not None:
-                    SUMMARY_CACHE.put(key, (mtime, size), summary)
-    except Exception:  # noqa: BLE001 - serial parsing in the caller remains the fallback
-        return
+def _finish_summary(path: Path, state: _SummaryState) -> dict:
+    is_subagent = path.parent.name == "subagents"
+    sub_meta = _subagent_meta(path, state.subagent_prompt) if is_subagent else None
+    if sub_meta:
+        cwd = state.cwd or decode_project_name(path.parent.parent.parent.name)
+    else:
+        cwd = state.cwd or decode_project_name(path.parent.name)
+
+    st = common.safe_stat(path)
+    summary = common.make_summary(
+        agent="claude",
+        id=path.stem,
+        file=str(path),
+        title=state.claude_title
+        or (sub_meta["title"] if sub_meta else "")
+        or state.title
+        or state.ai_title
+        or "(untitled session)",
+        cwd=cwd,
+        git_branch=state.git_branch,
+        version=state.version,
+        first_ts=state.first_ts,
+        last_ts=state.last_ts,
+        n_user=state.n_user + (state.sidechain_users if is_subagent else 0),
+        n_assistant=state.n_assistant,
+        n_tool=state.n_tool,
+        n_records=state.n_records,
+        model=sorted(state.models)[0] if state.models else "",
+        mtime=st.st_mtime if st else 0,
+        # Latest Claude Code AI-generated session title (the one its /resume
+        # picker shows); "" if none yet.
+        ai_title=state.ai_title,
+        claude_title=state.claude_title,
+        agent_name=state.agent_name,
+    )
+    if sub_meta:
+        summary.update({key: value for key, value in sub_meta.items() if key != "title"})
+    return summary
+
+
+_SUMMARIES = common.JsonlAccumulators(_SummaryState, skip_line=_skip_line)
+
+
+def _summary_worker(path_str: str) -> dict:
+    """Summarize one transcript in a cold-scan worker process."""
+    return _session_summary_uncached(Path(path_str))
 
 
 def session_summary(path: Path) -> dict:
@@ -296,99 +449,7 @@ def session_summary(path: Path) -> dict:
 
 
 def _session_summary_uncached(path: Path) -> dict:
-    records = list(common.iter_jsonl(path))
-    is_subagent = path.parent.name == "subagents"
-    ai_title = ""
-    claude_title = ""
-    agent_name = ""
-    cwd = ""
-    git_branch = ""
-    version = ""
-    first_ts = None
-    last_ts = None
-    n_user = n_assistant = n_tool = 0
-    models: set[str] = set()
-
-    for rec in records:
-        t = rec.get("type")
-        if t == "ai-title" and rec.get("aiTitle"):
-            ai_title = rec["aiTitle"]
-        elif t == "custom-title" and rec.get("customTitle"):
-            claude_title = rec["customTitle"]
-        elif t == "agent-name" and rec.get("agentName"):
-            agent_name = rec["agentName"]
-        if rec.get("cwd"):
-            cwd = rec["cwd"]
-        if rec.get("gitBranch"):
-            git_branch = rec["gitBranch"]
-        if rec.get("version"):
-            version = rec["version"]
-        ts = rec.get("timestamp")
-        if ts:
-            first_ts = first_ts or ts
-            last_ts = ts
-        if (
-            t == "user"
-            and not rec.get("isMeta")
-            and (is_subagent or not rec.get("isSidechain"))
-        ):
-            # Skip system-injected wrappers so the count matches the user outline.
-            text = _user_record_text(rec)
-            if text and not _synthetic_user_notice(text):
-                n_user += 1
-        if t == "attachment" and not rec.get("isSidechain"):
-            att = rec.get("attachment", {})
-            if (
-                att.get("type") == "queued_command"
-                and att.get("prompt")
-                and not _synthetic_user_notice(att["prompt"])
-            ):
-                n_user += 1
-        if t == "assistant":
-            msg = rec.get("message", {})
-            if msg.get("model"):
-                models.add(msg["model"])
-            for b in msg.get("content", []) or []:
-                if isinstance(b, dict) and b.get("type") == "tool_use":
-                    n_tool += 1
-            n_assistant += 1
-
-    sub_meta = _subagent_meta(path, records) if is_subagent else None
-    if sub_meta:
-        cwd = cwd or decode_project_name(path.parent.parent.parent.name)
-    else:
-        cwd = cwd or decode_project_name(path.parent.name)
-
-    st = common.safe_stat(path)
-    summary = common.make_summary(
-        agent="claude",
-        id=path.stem,
-        file=str(path),
-        title=claude_title
-        or (sub_meta["title"] if sub_meta else "")
-        or _first_user_text(records)
-        or ai_title
-        or "(untitled session)",
-        cwd=cwd,
-        git_branch=git_branch,
-        version=version,
-        first_ts=first_ts,
-        last_ts=last_ts,
-        n_user=n_user,
-        n_assistant=n_assistant,
-        n_tool=n_tool,
-        n_records=len(records),
-        model=sorted(models)[0] if models else "",
-        mtime=st.st_mtime if st else 0,
-        # Latest Claude Code AI-generated session title (the one its /resume
-        # picker shows); "" if none yet.
-        ai_title=ai_title,
-        claude_title=claude_title,
-        agent_name=agent_name,
-    )
-    if sub_meta:
-        summary.update({key: value for key, value in sub_meta.items() if key != "title"})
-    return summary
+    return _SUMMARIES.summarize(path, lambda state: _finish_summary(path, state))
 
 
 def list_sessions() -> list[dict]:
@@ -402,7 +463,11 @@ def list_sessions() -> list[dict]:
         files.extend(proj_dir.glob("*.jsonl"))
         # Sub-agents live one level down: <session-id>/subagents/agent-*.jsonl
         files.extend(proj_dir.glob("*/subagents/*.jsonl"))
-    _prefill_summaries(files)
+    common.prefill_summaries(
+        SUMMARY_CACHE,
+        [(str(path), common.file_identity(path), (str(path),)) for path in files],
+        _summary_worker, threshold=_PARALLEL_SCAN_THRESHOLD,
+    )
     out: list[dict] = []
     for path in files:
         try:
@@ -674,7 +739,7 @@ def _fold_branches(records: list[dict], events: list[dict], active_leaf) -> list
 
 def parse_session(path: Path) -> dict:
     """Full structured parse of one Claude Code session, ready for rendering."""
-    records = list(common.iter_jsonl(path))
+    records = list(_iter_records(path))
 
     results_by_id: dict[str, dict] = {}
     tool_uses_by_id: dict[str, dict] = {}
@@ -697,7 +762,6 @@ def parse_session(path: Path) -> dict:
                         "is_error": bool(b.get("is_error")),
                         "text": norm["text"],
                         "images": norm["images"],
-                        "structured": rec.get("toolUseResult"),
                     }
                     if rec.get("uuid"):
                         tool_id_by_result_uuid[rec["uuid"]] = tid
@@ -961,6 +1025,8 @@ def parse_session(path: Path) -> dict:
             continue
 
     events = _fold_branches(records, events, active_leaf)
+    # Pinned to the top, as Codex shows its base instructions.
+    events[:0] = _system_prompt_events(records)
 
     # Cross-session fork: branching into a new "section" spawns a fresh session
     # file whose copied-over records each carry a `forkedFrom` pointer into the
@@ -982,7 +1048,7 @@ def parse_session(path: Path) -> dict:
             "file": str(cand) if cand.exists() else "",
         }
 
-    sub_meta = _subagent_meta(path, records)
+    sub_meta = _subagent_meta(path, _subagent_first_user_text(records))
     if sub_meta:
         meta.setdefault("cwd", decode_project_name(path.parent.parent.parent.name))
     out = {

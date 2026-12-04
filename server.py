@@ -10,10 +10,12 @@ sidebar. Run it and open the printed URL.
 
 Parsing lives in claude_parser.py / codex_parser.py / cursor_parser.py /
 opencode_parser.py (one module per transcript source, all emitting the same
-event shapes); this module is the HTTP layer plus what spans sources: the
-unified session list, full-text search, viewer-owned custom names, and
-summary-cache persistence. Bundling a session into a shareable single-file
-HTML export lives in export_html.py.
+event shapes), and catalog.py merges them into one session list (with
+custom names, summary-cache persistence, and Mica decoration). This module is
+the HTTP layer on top: the JSON API, the local-file actions, the prompt
+export, and wiring for the full-text search index (search_index.py, built
+from search_text.py). Bundling a session into a shareable single-file HTML
+export lives in export_html.py.
 
 Optional Mica: when the Mica daemon is capturing transcripts (see mica/),
 the viewer reads its store (never writes it) to flag transcripts
@@ -27,6 +29,7 @@ Usage:
                      [--cursor-chats-dir PATH] [--opencode-db PATH]
                      [--custom-names-file PATH]
                      [--mica PATH | --no-mica]
+                     [--search-index PATH] [--reset-cache]
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import argparse
 import hmac
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -46,40 +50,19 @@ from urllib.parse import parse_qs, urlparse
 
 import claude_parser as claude
 import codex_parser as codex
+import catalog
 import common
 import cursor_parser as cursor
 import mirror
 import runs
 import export_html
 import opencode_parser as opencode
+import search_index
 import settings_check
 from mica import store as micastore
 
 STATIC_DIR = export_html.STATIC_DIR
 
-# The transcript sources, in sidebar merge order. Every parser module exposes
-# configure() / list_sessions() / SUMMARY_CACHE; sessions that live in a
-# database rather than a file on disk are additionally routed by the scheme
-# table below, real transcript paths by _path_parser().
-PARSERS = {
-    "claude": claude,
-    "codex": codex,
-    "cursor": cursor,
-    "opencode": opencode,
-}
-
-# Scheme prefix -> parse-by-id, for database-backed sessions.
-SCHEME_PARSERS = {
-    cursor.SESSION_SCHEME: cursor.parse_session_by_id,
-    cursor.CLI_SESSION_SCHEME: cursor.parse_cli_store_by_id,
-    opencode.SESSION_SCHEME: opencode.parse_session_by_id,
-}
-# Session ids that name a row in a database rather than a file on disk. These
-# never resolve to a transcript path, so every path-based check skips them.
-SYNTHETIC_SCHEMES = tuple(SCHEME_PARSERS)
-DEFAULT_CUSTOM_NAMES_FILE = (
-    Path.home() / ".config" / "cc_transcript_viewer" / "names.json"
-)
 # Loopback only by default: the app reads private transcripts, so it must not be
 # reachable from the network unless the user deliberately overrides --host.
 DEFAULT_HOST = "127.0.0.1"
@@ -105,16 +88,10 @@ AUTH_COOKIE = "cc_auth"
 REPORT_FILE: Path | None = None
 REPORT_NAME = "Method trajectories"
 
-# Set by main() so handlers can reach it.
-CUSTOM_NAMES_FILE = DEFAULT_CUSTOM_NAMES_FILE
-# Read-only view of Mica, or None when the feature is off (the
-# default unless a store exists at micastore.DEFAULT_STORE_DIR or --mica).
-MICA: micastore.StoreReader | None = None
-MICA_ERROR: str | None = None  # last failure attaching store state to the list
-
-# Full-session parsers for Mica's copies, by the parser name the store records.
-MICA_PARSERS = {"claude": claude, "codex": codex}
-CACHE_FILE = Path.home() / ".cache" / "transcript_viewer" / "summaries.json"
+DEFAULT_SEARCH_INDEX_FILE = catalog.CACHE_FILE.with_name("search-index.sqlite3")
+# The full-text search index, set by configure_search(); None leaves search
+# off (tests that don't configure one never touch the real cache).
+SEARCH: search_index.SearchIndex | None = None
 
 # File types that macOS may execute or install when opened. Local-file links
 # are for source/documents, never for launching transcript-supplied programs.
@@ -124,402 +101,12 @@ UNSAFE_OPEN_SUFFIXES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Viewer-owned custom transcript names
-# ---------------------------------------------------------------------------
-_CUSTOM_NAMES_LOCK = threading.Lock()
-_CUSTOM_NAMES_CACHE: tuple[int | None, dict[str, str]] | None = None
-
-
-def _load_custom_names() -> dict[str, str]:
-    """Load the custom-name map, refreshing when it changes on disk."""
-    global _CUSTOM_NAMES_CACHE
-    with _CUSTOM_NAMES_LOCK:
-        try:
-            mtime = CUSTOM_NAMES_FILE.stat().st_mtime_ns
-        except OSError:
-            mtime = None
-        if _CUSTOM_NAMES_CACHE and _CUSTOM_NAMES_CACHE[0] == mtime:
-            return _CUSTOM_NAMES_CACHE[1].copy()
-        try:
-            raw = json.loads(CUSTOM_NAMES_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        names = {
-            str(key): value
-            for key, value in raw.items()
-            if isinstance(value, str) and value.strip()
-        } if isinstance(raw, dict) else {}
-        _CUSTOM_NAMES_CACHE = (mtime, names)
-        return names.copy()
-
-
-def _custom_name_key(session: dict) -> str:
-    """Stable across transcript moves, including Codex archival."""
-    parts = [session.get("agent", ""), session.get("id", "")]
-    if session.get("is_subagent") and session.get("parent_id"):
-        parts.insert(1, session["parent_id"])
-    return ":".join(str(part) for part in parts)
-
-
-def _apply_custom_name(session: dict) -> dict:
-    """Add original/custom title fields and select the effective title."""
-    original = session.get("original_title") or session.get("title") or "(untitled session)"
-    custom = _load_custom_names().get(_custom_name_key(session), "")
-    session["original_title"] = original
-    session["custom_title"] = custom
-    session["title"] = custom or original
-    return session
-
-
-def _set_custom_name(session: dict, name: str) -> None:
-    """Persist one override using an atomic same-directory replacement."""
-    global _CUSTOM_NAMES_CACHE
-    key = _custom_name_key(session)
-    with _CUSTOM_NAMES_LOCK:
-        try:
-            raw = json.loads(CUSTOM_NAMES_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        names = raw if isinstance(raw, dict) else {}
-        if name:
-            names[key] = name
-        else:
-            names.pop(key, None)
-        CUSTOM_NAMES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temp = CUSTOM_NAMES_FILE.with_name(CUSTOM_NAMES_FILE.name + ".tmp")
-        temp.write_text(
-            json.dumps(names, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temp.replace(CUSTOM_NAMES_FILE)
-        _CUSTOM_NAMES_CACHE = (CUSTOM_NAMES_FILE.stat().st_mtime_ns, names.copy())
-
-
-# ---------------------------------------------------------------------------
-# Summary-cache persistence (the parsers own the caches; we own the file)
-# ---------------------------------------------------------------------------
-_CACHE_VERSION = 2
-_CACHE_LOCK = threading.Lock()
-_CACHE_LOADED = False
-_PARSER_CACHES = {name: parser.SUMMARY_CACHE for name, parser in PARSERS.items()}
-
-
-def load_summary_caches() -> None:
-    """Load viewer-owned sidebar summaries from disk once, best effort."""
-    global _CACHE_LOADED
-    with _CACHE_LOCK:
-        if _CACHE_LOADED:
-            return
-        _CACHE_LOADED = True
-        try:
-            payload = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if payload.get("version") != _CACHE_VERSION:
-            return
-        for name, cache in _PARSER_CACHES.items():
-            cache.load(payload.get(name) or {})
-
-
-def save_summary_caches() -> None:
-    """Atomically persist a snapshot of every parser's summary cache, best effort.
-
-    Merged over what is already on disk, never a blind overwrite: several
-    viewer processes can share this file (two servers, a CLI run), and each
-    holds summaries only for what it has looked at. Overwriting with one
-    process's view would silently discard the others' entries and force full
-    rescans on their next start. A stale merged-in entry costs nothing — its
-    fingerprint just misses and that one file is recomputed.
-    """
-    if not any(cache.dirty for cache in _PARSER_CACHES.values()):
-        return
-    snapshots = {name: cache.snapshot() for name, cache in _PARSER_CACHES.items()}
-    try:
-        existing = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-        if existing.get("version") != _CACHE_VERSION:
-            existing = {}
-    except (OSError, json.JSONDecodeError):
-        existing = {}
-    payload: dict = {"version": _CACHE_VERSION}
-    for name, (_gen, data) in snapshots.items():
-        merged = dict(existing.get(name) or {})
-        merged.update(data)
-        payload[name] = merged
-    try:
-        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temp = CACHE_FILE.with_name(CACHE_FILE.name + ".tmp")
-        temp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        temp.replace(CACHE_FILE)
-    except OSError:
-        return
-    # Clear each dirty flag only if nothing changed since its snapshot, so a
-    # concurrent update is never marked as saved.
-    for name, (generation, _data) in snapshots.items():
-        _PARSER_CACHES[name].mark_saved(generation)
-
-
-# ---------------------------------------------------------------------------
-# Unified session list / dispatch
-# ---------------------------------------------------------------------------
 def list_sessions() -> list[dict]:
-    """Flat list of every session from every source, newest first.
-
-    In mirror mode the sources are the per-pod transcript trees under the mirror
-    (see mirror.py); the hub's own local transcripts are intentionally excluded
-    so the list is only the pods being overseen. Run mode returns runs.collect()
-    unchanged: each run's red parent followed by its children, by run number.
-    """
-    load_summary_caches()
-    if runs.enabled():
-        # Keep run order (the sidebar nests by is_subagent/parent_file) instead of
-        # the mtime regroup below.
-        out = runs.collect()
-        save_summary_caches()
-        for session in out:
-            _apply_custom_name(session)
-        return out
-    out: list[dict] = mirror.collect() if mirror.enabled() else []
-    for parser in (() if mirror.enabled() else PARSERS.values()):
-        try:
-            out.extend(parser.list_sessions())
-        except Exception:  # noqa: BLE001 — one broken source must not hide the rest
-            pass
-
-    if not mirror.enabled():
-        _apply_mica(out)
-    save_summary_caches()
-
-    for session in out:
-        _apply_custom_name(session)
-    out.sort(key=_recency, reverse=True)
-
-    # Place each sub-agent directly under its parent session rather than at its
-    # own mtime slot. An actively-updated parent floats to the top of the
-    # time-sorted list while its sub-agents (last touched earlier) sink down and
-    # appear to belong to whatever unrelated session precedes them. Grouping
-    # keeps a sub-agent visually attached to the session that spawned it.
-    parent_files = {s["file"] for s in out if not s.get("is_subagent")}
-    subs_by_parent: dict[str, list] = {}
-    for s in out:
-        if s.get("is_subagent") and s.get("parent_file") in parent_files:
-            subs_by_parent.setdefault(s["parent_file"], []).append(s)
-
-    grouped: list[dict] = []
-    for s in out:
-        if s.get("is_subagent"):
-            # Orphans (parent file not in the list) keep their own mtime slot;
-            # everything else is emitted under its parent below.
-            if s.get("parent_file") not in parent_files:
-                grouped.append(s)
-            continue
-        grouped.append(s)
-        grouped.extend(subs_by_parent.get(s["file"], []))
-    return grouped
-
-
-# ---------------------------------------------------------------------------
-# Mica (optional, read-only)
-# ---------------------------------------------------------------------------
-def _apply_mica(sessions: list) -> None:
-    """Attach each live session's mica state, and add a row, read from
-    Mica's copy, for every captured transcript no live session matches."""
-    global MICA_ERROR
-    reader = MICA
-    if reader is None:
-        return
-    try:
-        live_keys = set()
-        for s in sessions:
-            path = s.get("file") or ""
-            if not path or path.startswith(SYNTHETIC_SCHEMES):
-                continue
-            key = reader.key_for_path(path)
-            if key:
-                s["mica"] = reader.badge(key)
-                live_keys.add(key)
-        for key, entry in reader.index().items():
-            if key not in live_keys:
-                sessions.append(_mica_copy_row(reader, key, entry))
-        MICA_ERROR = None
-    except Exception as e:  # noqa: BLE001 - report it rather than break the list
-        MICA_ERROR = f"could not read the store: {e}"
-
-
-def _mica_copy_row(reader, key: str, entry: dict) -> dict:
-    badge = dict(reader.badge(key), copy=True)
-    parser = MICA_PARSERS.get(entry.get("parser"))
-    record = reader.record(key)
-    gen = reader.best_generation(record) if record else None
-    gen_path = reader.generation_path(key, gen) if gen else None
-    if parser is not None and gen_path is not None:
-        try:
-            summary = dict(parser.session_summary(gen_path))
-            summary["mica"] = dict(badge, generation=gen["id"])
-            return summary
-        except (OSError, ValueError) as e:
-            badge["error"] = f"capture could not be read: {e}"
-    else:
-        badge["error"] = "no readable capture"
-    # Still list it, so nothing in the store goes unseen.
-    return common.make_summary(agent=entry.get("parser") or "", id=key,
-                               file=str(gen_path or reader.files_dir / key),
-                               title=Path(str(entry.get("path") or key)).name, mica=badge)
-
-
-def mica_status() -> dict:
-    if MICA is None:
-        return {"enabled": False}
-    try:
-        status = MICA.status()
-    except Exception as e:  # noqa: BLE001
-        return {"enabled": True, "running": False, "error": f"could not read the store: {e}"}
-    if MICA_ERROR:
-        status["error"] = MICA_ERROR
-    return status
-
-
-def mica_compare(file_id: str) -> dict:
-    """How a session's live transcript compares with its captured copy.
-
-    ``file_id`` may be a live transcript path or a store copy's path; either
-    way the comparison is between the live file (if any) and the capture.
-    """
-    if MICA is None:
-        return {"state": "disabled"}
-    if file_id.startswith(SYNTHETIC_SCHEMES):
-        return {"state": "unsupported"}
-    target = resolve_transcript_file(file_id)
-    located = MICA.locate(target)
-    if located:
-        key, gen, record = located
-        live = record.get("path") if record.get("status") == "active" else None
-        result = MICA.compare(key, live)
-        result["viewing_generation"] = gen.get("id")
-        return result
-    key = MICA.key_for_path(str(target))
-    if key is None:
-        return {"state": "untracked"}
-    return MICA.compare(key, target)
-
-
-def _recency(s: dict) -> float:
-    """When the conversation last had real activity — the sidebar's sort key.
-
-    The last recorded timestamp, not the file mtime: Claude Code appends
-    post-hoc bookkeeping (`last-prompt` records for its /resume picker) to old
-    transcripts, which bumps their mtime days after the conversation ended and
-    would shuffle them to the top of a mtime-sorted list while their visible
-    "Nd ago" label still shows the real age.
-    """
-    ts = s.get("last_ts")
-    if isinstance(ts, str) and ts:
-        try:
-            return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            pass
-    return s.get("mtime") or 0
-
-
-def _under(target: Path, root: Path) -> bool:
-    try:
-        root = root.resolve()
-    except OSError:
-        return False
-    return target == root or root in target.parents
-
-
-def _path_parser(target: Path):
-    """The parse function that owns a real transcript path, or None if the
-    path lies outside every allowed transcript root."""
-    if runs.enabled():
-        return runs.parse if runs.owns(target) else None
-    if mirror.enabled():
-        return mirror.parse if mirror.owns(target) else None
-    if MICA is not None and _under(target, MICA.files_dir):
-        located = MICA.locate(target)
-        parser = MICA_PARSERS.get(located[2].get("parser")) if located else None
-        return parser.parse_session if parser else None
-    if _under(target, claude.PROJECTS_DIR):
-        return claude.parse_session
-    if _under(target, codex.SESSIONS_DIR) or (
-        codex.ARCHIVED_SESSIONS_DIR.exists() and _under(target, codex.ARCHIVED_SESSIONS_DIR)
-    ):
-        return codex.parse_session
-    if cursor.is_cli_transcript(target):
-        return cursor.parse_cli_session
-    return None
-
-
-def parse_session(target: Path) -> dict | None:
-    """Dispatch to the right parser based on which transcript root owns the file.
-
-    Returns None if the file is outside every allowed root.
-    """
-    parse = _path_parser(target)
-    return parse(target) if parse else None
-
-
-def load_session(file_id: str) -> dict | None:
-    """Resolve a session id to parsed data, for both `/api/session` and search.
-
-    Cursor IDE sessions use ``cursordb:<composerId>``; Cursor CLI store.db
-    sessions use ``cursorcli:<sessionId>``; opencode sessions use
-    ``opencode:<sessionID>``. Everything else is a real transcript path that
-    must resolve under an allowed root.
-    """
-    for scheme, parse_by_id in SCHEME_PARSERS.items():
-        if file_id.startswith(scheme):
-            data = parse_by_id(file_id[len(scheme):])
-            return _apply_custom_name(data) if data is not None else None
-    target = Path(file_id).expanduser().resolve()
-    if not target.exists():
-        return None
-    data = parse_session(target)
-    if data is None:
-        return None
-    located = MICA.locate(target) if MICA is not None else None
-    if located:
-        key, gen, record = located
-        data["mica_copy"] = {
-            "key": key,
-            "generation": gen.get("id"),
-            "reason": gen.get("reason"),
-            "started": gen.get("started"),
-            "closed": gen.get("closed"),
-            "close_reason": gen.get("close_reason"),
-            "original_path": record.get("path"),
-            "live": record.get("status") == "active",
-        }
-    return _apply_custom_name(data)
-
-
-def resolve_transcript_file(file_id: str) -> Path:
-    """Resolve a session id to its on-disk transcript under an allowed root.
-
-    Raises FileNotFoundError if the id is synthetic (Cursor and opencode
-    database sessions have no transcript file) or missing, and PermissionError
-    if the path lies outside every transcript root.
-    """
-    if file_id.startswith(SYNTHETIC_SCHEMES):
-        raise FileNotFoundError(file_id)
-    target = Path(file_id).expanduser().resolve()
-    if not target.exists():
-        raise FileNotFoundError(file_id)
-    if _path_parser(target) is None:
-        raise PermissionError(file_id)
-    return target
-
-
-def session_file_mtime(file_id: str) -> float | None:
-    """Return a real transcript's mtime without parsing any session content.
-
-    Synthetic database ids return None; their change detection continues to use
-    the regular session-list refresh.
-    """
-    if file_id.startswith(SYNTHETIC_SCHEMES):
-        return None
-    return resolve_transcript_file(file_id).stat().st_mtime
+    """catalog.list_sessions(), also telling the search index about the list."""
+    sessions = catalog.list_sessions()
+    if SEARCH is not None:
+        SEARCH.notify(sessions)
+    return sessions
 
 
 def reveal_transcript_file(file_id: str) -> Path:
@@ -529,7 +116,7 @@ def reveal_transcript_file(file_id: str) -> Path:
     the file in Finder rather than launching it, so this cannot be turned into
     a way to run something.
     """
-    target = resolve_transcript_file(file_id)
+    target = catalog.resolve_transcript_file(file_id)
     if sys.platform != "darwin":
         raise NotImplementedError("revealing files is currently supported on macOS")
     subprocess.run(
@@ -550,7 +137,7 @@ def open_local_file(file_id: str, path_value: str) -> Path:
     image viewer: clicking model-authored text must never become a launcher for
     arbitrary programs elsewhere on the machine.
     """
-    data = load_session(file_id)
+    data = catalog.load_session(file_id)
     if data is None:
         raise FileNotFoundError("session not found")
     cwd = (data.get("meta") or {}).get("cwd")
@@ -561,7 +148,7 @@ def open_local_file(file_id: str, path_value: str) -> Path:
     target = (raw_target if raw_target.is_absolute() else workspace / raw_target).resolve()
     if not target.exists():
         raise FileNotFoundError("linked file not found")
-    if not _under(target, workspace):
+    if not catalog.is_within(target, workspace):
         raise PermissionError("linked file is outside the session workspace")
     if not (target.is_file() or target.is_dir()):
         raise PermissionError("linked path is not a regular file or directory")
@@ -583,193 +170,164 @@ def open_local_file(file_id: str, path_value: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Full-text search across transcript content
+# Full-text search (the index itself lives in search_index.py)
 # ---------------------------------------------------------------------------
-# Cache: session file id -> (mtime, all_user_message_text, rest_of_text).
-# Ids are transcript paths or synthetic database schemes, matching /api/session.
-_TEXT_CACHE: dict[str, tuple[float, str, str]] = {}
-
-# User prompts should outrank generated/tool output without overwhelming a
-# custom title selected specifically to identify the transcript.
-USER_MSG_WEIGHT = 50
-CUSTOM_TITLE_WEIGHT = 10_000
-NATIVE_TITLE_WEIGHT = CUSTOM_TITLE_WEIGHT // 2
-
-
-# Input fields worth indexing on a flat-shape (Codex) tool call, including the
-# nested calls an orchestration-style exec unpacks into.
-_FLAT_INPUT_SEARCH_KEYS = ("cmd", "command", "file_path", "query", "prompt")
+def configure_search(path, workers: int = search_index.DEFAULT_WORKERS) -> None:
+    """Use the search index at ``path`` (closing any previous one)."""
+    global SEARCH
+    if SEARCH is not None:
+        SEARCH.close()
+    SEARCH = search_index.SearchIndex(
+        path, catalog.load_session, workers=workers,
+        worker_setup=lambda: (catalog.configure_sources, (catalog.source_settings(),)),
+    )
 
 
-def _event_text(ev: dict) -> list[str]:
-    """All searchable text from a single event (both agent shapes)."""
-    parts: list[str] = []
-
-    def add(x):
-        if x and isinstance(x, str):
-            parts.append(x)
-
-    if ev.get("blocks"):  # block shape (Claude Code / Cursor / opencode)
-        for b in ev["blocks"]:
-            add(b.get("text"))
-            if b.get("type") == "tool_use":
-                inp = b.get("input") or {}
-                if isinstance(inp, dict):
-                    for k in ("command", "file_path", "pattern", "query", "prompt", "description", "content", "url"):
-                        add(inp.get(k))
-                res = b.get("result") or {}
-                if isinstance(res, dict):
-                    add(res.get("text"))
-    else:  # Codex shape
-        add(ev.get("text"))
-        add(ev.get("summary"))
-        add(ev.get("query"))
-        inp = ev.get("input")
-        if isinstance(inp, str):
-            add(inp)
-        elif isinstance(inp, dict):
-            for k in _FLAT_INPUT_SEARCH_KEYS:
-                add(inp.get(k))
-            for call in inp.get("calls") or []:
-                nested = call.get("input") if isinstance(call, dict) else None
-                if isinstance(nested, str):
-                    add(nested)
-                elif isinstance(nested, dict):
-                    for k in _FLAT_INPUT_SEARCH_KEYS:
-                        add(nested.get(k))
-        res = ev.get("result")
-        if isinstance(res, dict):
-            add(res.get("output"))
-        act = ev.get("action")
-        if isinstance(act, dict):
-            for q in act.get("queries") or []:
-                add(q)
-        request = ev.get("request")
-        if isinstance(request, dict):
-            add(request.get("tool"))
-            add(request.get("cwd"))
-            add(request.get("justification"))
-            command = request.get("command")
-            if isinstance(command, str):
-                add(command)
-            elif isinstance(command, list):
-                for part in command:
-                    add(part)
-    return parts
+def search_status() -> dict | None:
+    return SEARCH.status() if SEARCH is not None else None
 
 
-def _session_segments(data: dict) -> tuple[str, str]:
-    """Split a parsed session into (all user messages, everything else).
-
-    User messages are scored above generated/tool content. Image blobs are
-    skipped throughout.
-    """
-    user: list[str] = []
-    rest: list[str] = []
-    cwd = (data.get("meta") or {}).get("cwd")
-    if cwd:
-        rest.append(cwd)
-
-    def add_event(ev: dict) -> None:
-        if ev.get("kind") == "branch":
-            for group in ev.get("groups", []) or []:
-                for ge in group:
-                    add_event(ge)
-        elif ev.get("kind") == "user":
-            user.extend(_event_text(ev))
-        else:
-            rest.extend(_event_text(ev))
-
-    for ev in data.get("events", []) or []:
-        add_event(ev)
-    return "\n".join(user), "\n".join(rest)
-
-
-def session_segments(s: dict) -> tuple[str, str]:
-    """(user messages, rest) for one session, cached by its mtime.
-
-    Works for both real transcript files and synthetic-id sessions (the
-    `cursordb:` / `cursorcli:` / `opencode:` schemes); the session summary
-    already carries a stable mtime.
-    """
-    key = s.get("file", "")
-    mtime = s.get("mtime") or 0
-    cached = _TEXT_CACHE.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1], cached[2]
-    try:
-        data = load_session(key)
-    except Exception:  # noqa: BLE001
-        data = None
-    user, rest = _session_segments(data) if data else ("", "")
-    _TEXT_CACHE[key] = (mtime, user, rest)
-    return user, rest
-
-
-def _search_title_segments(session: dict) -> tuple[str, str]:
-    """Return viewer-custom and native-title text as distinct score tiers."""
-    custom = session.get("custom_title") or ""
-    native_titles = []
-    # Sources with stored AI- or user-authored names. Codex's legacy `title`
-    # is usually the first prompt, but newer versions also expose `ai_title`.
-    if session.get("agent") in {"claude", "codex", "cursor", "opencode"}:
-        for title in (
-            session.get("original_title"),
-            session.get("claude_title"),
-            session.get("ai_title"),
-        ):
-            if title and title != custom and title not in native_titles:
-                native_titles.append(title)
-    return custom, "\n".join(native_titles)
-
-
-def search_sessions(query: str) -> list[dict]:
-    """Return [{file, snippet, score}] for sessions whose content matches `query`.
-
-    Viewer custom-title hits rank first. Claude/Cursor native titles receive
-    half that weight, followed by user messages and ordinary transcript text.
-    Among equal scores, an earlier first occurrence wins.
-    """
-    q = (query or "").strip().lower()
-    if not q:
+def search_sessions(query: str, *, wait: bool = False) -> list[dict] | None:
+    """[{file, snippet, score, pos}] for sessions matching ``query``, best
+    first, or None when a newer search replaced this one. Answers from what is
+    indexed unless ``wait`` brings the index up to date first."""
+    if SEARCH is None or not common.normalize_search_text(query):
         return []
-    out = []
-    for s in list_sessions():
-        user, rest = session_segments(s)
-        custom, native = _search_title_segments(s)
-        custom_low = custom.lower()
-        native_low, user_low, rest_low = native.lower(), user.lower(), rest.lower()
-        c_custom = custom_low.count(q)
-        c_native = native_low.count(q)
-        c_user = user_low.count(q)
-        c_rest = rest_low.count(q)
-        if not c_custom and not c_native and not c_user and not c_rest:
-            continue
-        score = (
-            c_custom * CUSTOM_TITLE_WEIGHT
-            + c_native * NATIVE_TITLE_WEIGHT
-            + c_user * USER_MSG_WEIGHT
-            + c_rest
-        )
-        if c_custom:
-            combined, idx = custom, custom_low.find(q)
-            pos = idx
-        elif c_native:
-            combined, idx = native, native_low.find(q)
-            pos = len(custom) + idx
-        elif c_user:
-            combined, idx = user, user_low.find(q)
-            pos = len(custom) + len(native) + idx
-        else:
-            combined, idx = rest, rest_low.find(q)
-            pos = len(custom) + len(native) + len(user) + idx
-        start = max(0, idx - 50)
-        snippet = combined[start:idx + len(q) + 70].replace("\n", " ").strip()
-        if start > 0:
-            snippet = "…" + snippet
-        out.append({"file": s["file"], "snippet": snippet, "score": score, "pos": pos})
-    out.sort(key=lambda m: (-m["score"], m["pos"]))
+    return SEARCH.search(query, list_sessions(), wait=wait)
+
+
+# ---------------------------------------------------------------------------
+# Prompt export: every user prompt from a set of sessions, as one Markdown
+# document (for pasting into another model and asking "when did I say X?").
+# ---------------------------------------------------------------------------
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PROMPT_EXPORT_MAX_SESSIONS = 2000
+_AGENT_LABELS = {"claude": "Claude", "codex": "Codex", "cursor": "Cursor", "opencode": "opencode"}
+
+
+def _prompt_text(ev: dict) -> str:
+    """The human-typed text of a `user` event (either message shape)."""
+    blocks = ev.get("blocks")
+    if not blocks:
+        return (ev.get("text") or "").strip()
+    parts = [b.get("text") for b in blocks if b.get("type") == "text" and b.get("text")]
+    if any(b.get("type") == "image" for b in blocks):
+        parts.append("[image attached]")
+    return "\n".join(parts).strip()
+
+
+def _local_day_and_time(ts) -> tuple[str, str]:
+    """("YYYY-MM-DD", "HH:MM") in local time for an ISO timestamp, or ("", "")."""
+    if not isinstance(ts, str) or not ts:
+        return "", ""
+    try:
+        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return "", ""
+    local = parsed.astimezone() if parsed.tzinfo else parsed
+    return local.strftime("%Y-%m-%d"), local.strftime("%H:%M")
+
+
+def _session_prompts(data: dict, from_day: str, to_day: str) -> list[tuple[str, str, str, bool]]:
+    """[(day, time, text, in_abandoned_branch)] for each real user prompt
+    inside the local-day window; an undated prompt is kept only when no
+    window is set."""
+    out: list[tuple[str, str, str, bool]] = []
+
+    def walk(events, abandoned: bool) -> None:
+        for ev in events or []:
+            if ev.get("kind") == "branch":
+                for group in ev.get("groups", []) or []:
+                    walk(group, True)
+            elif ev.get("kind") == "user":
+                text = _prompt_text(ev)
+                if not text:
+                    continue
+                day, time = _local_day_and_time(ev.get("ts"))
+                if from_day or to_day:
+                    if not day:
+                        continue
+                    if from_day and day < from_day:
+                        continue
+                    if to_day and day > to_day:
+                        continue
+                out.append((day, time, text, abandoned))
+
+    walk(data.get("events"), False)
     return out
+
+
+def prompts_markdown(file_ids: list[str], from_day: str = "", to_day: str = "") -> dict:
+    """Build the Markdown prompt digest for `file_ids` (in the given order).
+
+    Only sessions the sidebar lists are included, and sub-agents are skipped:
+    their "user" turns are the parent agent's instructions, not the person.
+    Returns {"markdown", "sessions", "prompts"}.
+    """
+    listed = {s["file"]: s for s in list_sessions() if not s.get("is_subagent")}
+    seen: set[str] = set()
+    sections: list[str] = []
+    n_sessions = n_prompts = 0
+    for file_id in file_ids:
+        summary = listed.get(file_id)
+        if summary is None or file_id in seen:
+            continue
+        seen.add(file_id)
+        try:
+            data = catalog.load_session(file_id)
+        except Exception:  # noqa: BLE001 — one unreadable session must not sink the export
+            data = None
+        if not data:
+            continue
+        prompts = _session_prompts(data, from_day, to_day)
+        if not prompts:
+            continue
+        n_sessions += 1
+        n_prompts += len(prompts)
+        label = _AGENT_LABELS.get(summary.get("agent"), summary.get("agent") or "")
+        title = (summary.get("title") or data.get("title") or "(untitled session)").strip()
+        lines = [f"## [{label}] {title}"]
+        cwd = (data.get("meta") or {}).get("cwd") or summary.get("cwd")
+        if cwd:
+            lines.append(f"- Project: {cwd}")
+        if summary.get("git_branch"):
+            lines.append(f"- Branch: {summary['git_branch']}")
+        last_day, last_time = _local_day_and_time(summary.get("last_ts"))
+        if last_day:
+            lines.append(f"- Last active: {last_day} {last_time}")
+        lines.append(f"- Session: {summary.get('id') or data.get('id') or file_id}")
+        lines.append(f"- Prompts: {len(prompts)}")
+        lines.append("")
+        for day, time, text, abandoned in prompts:
+            when = f"{day} {time}".strip() or "undated"
+            suffix = " (abandoned branch)" if abandoned else ""
+            lines.append(f"### {when}{suffix}")
+            lines.append("")
+            lines.append(text)
+            lines.append("")
+        sections.append("\n".join(lines))
+
+    if from_day and to_day:
+        span = f"{from_day} to {to_day}"
+    elif from_day:
+        span = f"since {from_day}"
+    elif to_day:
+        span = f"through {to_day}"
+    else:
+        span = "all time"
+    head = [
+        f"# My prompts, {span}",
+        "",
+        f"{n_prompts} prompts across {n_sessions} sessions, in the viewer's current order "
+        "(newest activity first unless a search is active). Each `##` is one session; "
+        "each `###` is one prompt with its local date and time.",
+        "",
+    ]
+    return {
+        "markdown": "\n".join(head + sections).rstrip() + "\n",
+        "sessions": n_sessions,
+        "prompts": n_prompts,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -908,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
         if not file_arg:
             self._send_json({"error": "missing file param"}, status=400)
             return None
-        if not file_arg.startswith(SYNTHETIC_SCHEMES):
+        if not file_arg.startswith(catalog.SYNTHETIC_SCHEMES):
             target = Path(file_arg).expanduser().resolve()
             if not target.exists():
                 self._send_json({"error": "not found"}, status=404)
@@ -963,7 +521,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/sessions":
             try:
-                self._send_json({"sessions": list_sessions(), "mica": mica_status(),
+                self._send_json({"sessions": list_sessions(), "mica": catalog.mica_status(),
+                                 "search": search_status(),
                                  "setup": settings_check.check_settings(claude.PROJECTS_DIR.parent, codex.CODEX_HOME)})
             except Exception as e:  # noqa: BLE001
                 self._send_json({"error": str(e)}, status=500)
@@ -988,7 +547,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing file param"}, status=400)
                 return
             try:
-                mtime = session_file_mtime(file_arg)
+                mtime = catalog.session_file_mtime(file_arg)
             except FileNotFoundError:
                 self._send_json({"error": "not found"}, status=404)
                 return
@@ -1006,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             if file_arg is None:
                 return
             try:
-                self._send_json(mica_compare(file_arg))
+                self._send_json(catalog.mica_compare(file_arg))
             except FileNotFoundError:
                 self._send_json({"error": "not found"}, status=404)
             except PermissionError:
@@ -1019,7 +578,11 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(parsed.query)
             q = qs.get("q", [""])[0]
             try:
-                self._send_json({"matches": search_sessions(q)})
+                matches = search_sessions(q)
+                body = {"matches": matches or [], "search": search_status()}
+                if matches is None:
+                    body["superseded"] = True  # a newer search is running
+                self._send_json(body)
             except Exception as e:  # noqa: BLE001
                 self._send_json({"error": str(e)}, status=500)
             return
@@ -1029,7 +592,7 @@ class Handler(BaseHTTPRequestHandler):
             if file_arg is None:
                 return
             try:
-                data = load_session(file_arg)
+                data = catalog.load_session(file_arg)
             except Exception as e:  # noqa: BLE001
                 self._send_json({"error": str(e)}, status=500)
                 return
@@ -1044,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
             if file_arg is None:
                 return
             try:
-                data = load_session(file_arg)
+                data = catalog.load_session(file_arg)
                 if data is None:
                     self._send_json({"error": "forbidden"}, status=403)
                     return
@@ -1069,6 +632,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         route = urlparse(self.path).path
+        if route == "/api/prompts":
+            self._post_prompts()
+            return
         if route not in ("/api/open-local", "/api/reveal-transcript"):
             self.send_error(404)
             return
@@ -1107,6 +673,35 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json({"opened": str(opened)})
 
+    def _post_prompts(self):
+        """POST /api/prompts {files: [...], from?: "YYYY-MM-DD", to?: "YYYY-MM-DD"}
+        -> {markdown, sessions, prompts}. Session ids are a long list, hence
+        the larger body cap; each one still has to be a listed session."""
+        body = self._read_json_body(max_len=512 * 1024)
+        if body is None:
+            return
+        files = body.get("files")
+        if (
+            not isinstance(files, list)
+            or len(files) > PROMPT_EXPORT_MAX_SESSIONS
+            or not all(isinstance(f, str) and f for f in files)
+        ):
+            self._send_json({"error": "files must be a list of session ids"}, status=400)
+            return
+        days = []
+        for key in ("from", "to"):
+            value = body.get(key) or ""
+            if not isinstance(value, str) or (value and not _DAY_RE.match(value)):
+                self._send_json({"error": f"{key} must be YYYY-MM-DD"}, status=400)
+                return
+            days.append(value)
+        try:
+            result = prompts_markdown(files, *days)
+        except Exception as e:  # noqa: BLE001
+            self._send_json({"error": str(e)}, status=500)
+            return
+        self._send_json(result)
+
     def do_PUT(self):
         if not self._guard():
             return
@@ -1127,12 +722,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "name must be at most 200 characters"}, status=400)
             return
         try:
-            data = load_session(file_id)
+            data = catalog.load_session(file_id)
             if data is None:
                 self._send_json({"error": "session not found or forbidden"}, status=404)
                 return
-            _set_custom_name(data, name)
-            _apply_custom_name(data)
+            catalog.set_custom_name(data, name)
+            catalog.apply_custom_name(data)
         except Exception as e:  # noqa: BLE001
             self._send_json({"error": str(e)}, status=500)
             return
@@ -1143,19 +738,8 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
-def configure_mica(path, enabled: bool = True) -> None:
-    """Turn the read-only mica view on (when a store exists at ``path``) or off."""
-    global MICA
-    MICA = None
-    if not enabled or path is None:
-        return
-    reader = micastore.StoreReader(path)
-    if reader.available():
-        MICA = reader
-
-
 def main():
-    global CUSTOM_NAMES_FILE, HOST_CHECK, AUTH_TOKEN, REPORT_FILE, REPORT_NAME
+    global HOST_CHECK, AUTH_TOKEN, REPORT_FILE, REPORT_NAME
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--port", type=int, default=3132)
     ap.add_argument("--host", default=DEFAULT_HOST)
@@ -1164,7 +748,7 @@ def main():
     ap.add_argument(
         "--custom-names-file",
         type=Path,
-        default=DEFAULT_CUSTOM_NAMES_FILE,
+        default=catalog.DEFAULT_CUSTOM_NAMES_FILE,
         help="viewer-owned custom transcript names JSON file",
     )
     ap.add_argument(
@@ -1229,24 +813,47 @@ def main():
         help="Mica to check transcripts against (used when it exists)",
     )
     ap.add_argument("--no-mica", action="store_true", help="ignore any Mica")
+    ap.add_argument(
+        "--search-index",
+        type=Path,
+        default=DEFAULT_SEARCH_INDEX_FILE,
+        help="full-text search index (an SQLite file; rebuilt if deleted)",
+    )
+    ap.add_argument(
+        "--reset-cache",
+        action="store_true",
+        help="delete the search index and sidebar summary cache, then exit",
+    )
     args = ap.parse_args()
 
     AUTH_TOKEN = args.auth_token or os.environ.get("CC_VIEWER_TOKEN") or None
     REPORT_FILE = args.report.expanduser() if args.report else None
     REPORT_NAME = args.report_name
 
-    CUSTOM_NAMES_FILE = args.custom_names_file.expanduser()
-    claude.configure(args.projects_dir)
-    codex.configure(args.codex_home)
-    cursor.configure(
-        args.cursor_db,
-        projects_dir=args.cursor_projects_dir,
-        chats_dir=args.cursor_chats_dir,
-    )
-    mirror.configure(args.mirror)
-    runs.configure(args.runs)
-    opencode.configure(args.opencode_db)
-    configure_mica(args.mica.expanduser(), enabled=not args.no_mica)
+    if args.reset_cache:
+        removed = search_index.remove_index_files(args.search_index.expanduser())
+        if catalog.CACHE_FILE.exists():
+            catalog.CACHE_FILE.unlink()
+            removed.append(catalog.CACHE_FILE)
+        for path in removed:
+            print(f"removed {path}")
+        print("caches reset; they rebuild the next time the viewer runs" if removed
+              else "no caches to reset")
+        return
+
+    catalog.configure_sources({
+        "projects_dir": args.projects_dir,
+        "codex_home": args.codex_home,
+        "cursor_db": args.cursor_db,
+        "cursor_projects": args.cursor_projects_dir,
+        "cursor_chats": args.cursor_chats_dir,
+        "opencode_db": args.opencode_db,
+        "mica": None if args.no_mica else args.mica,
+        "custom_names": args.custom_names_file,
+        "mirror": args.mirror,
+        "runs": args.runs,
+    })
+    configure_search(args.search_index)
     # Enforce the Host allowlist only on the safe loopback default; if the user
     # deliberately binds elsewhere for LAN access, step aside so it still works.
     HOST_CHECK = args.host in LOOPBACK_HOSTS
@@ -1269,8 +876,9 @@ def main():
         print(f"  cursor projects: {cursor.PROJECTS_DIR}")
         print(f"  cursor chats:    {cursor.CHATS_DIR}")
         print(f"  opencode db:     {opencode.DB_PATH}")
-        if MICA is not None:
-            print(f"  Mica:     {MICA.root}")
+        if catalog.MICA is not None:
+            print(f"  Mica:     {catalog.MICA.root}")
+    print(f"  search index:    {SEARCH.path}")
     if AUTH_TOKEN is not None:
         print("  auth:            token required (?token=… on first visit sets a cookie)")
     else:
@@ -1287,6 +895,8 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nbye")
+    finally:
+        SEARCH.close()
 
 
 if __name__ == "__main__":

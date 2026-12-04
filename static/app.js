@@ -376,14 +376,24 @@ let AGENT_FILTER = "all";
 let MICA_STATUS = { enabled: false }; // mica heartbeat, from /api/sessions
 let FLAGGED_ONLY = false;             // sidebar shows only mica-flagged sessions
 let MICA_COMPARE = null;             // { file, sig, result } of the open transcript
-// ---------- live auto-refresh (always on) ----------
+// ---------- live auto-refresh (paused while the tab is hidden) ----------
 const SIDEBAR_POLL_MS = 1000;    // heavier scan across every transcript source
 const TRANSCRIPT_POLL_MS = 300;  // cheap stat of the open on-disk transcript
+// After a minute with no input and no change to the open transcript, poll
+// less often to spare the battery; either one restores the fast intervals.
+// Other sessions changing doesn't count: some agent is nearly always busy.
+const IDLE_AFTER_MS = 60000;
+const SIDEBAR_IDLE_POLL_MS = 5000;
+const TRANSCRIPT_IDLE_POLL_MS = 2000;
 let LAST_RENDERED_MTIME = 0;     // mtime of the open transcript as last rendered
 let LAST_RENDERED_TITLE = "";    // detects custom-name changes without transcript writes
 let LAST_SIG = "";               // cheap fingerprint of the session list
-// file -> snippet for the active content search, or null when no search is active
-let CONTENT_MATCHES = null;
+// Full-text search: its query, results, and the server index's status.
+const contentSearch = createContentSearch({
+  request: (q) => fetch("/api/search?q=" + encodeURIComponent(q)).then((res) => res.json()),
+  sessions: () => SESSIONS,
+  onChange: (query) => renderSidebar(query),
+});
 // Selected values for the dropdown filters; empty set = no constraint (all).
 const SELECTED_MODELS = new Set();
 const SELECTED_DIRS = new Set();
@@ -400,6 +410,9 @@ let PASSED_ONLY = false;
 let CONTAM_ONLY = false;
 // Inclusive local-date range over a session's last activity; "" = unbounded.
 const DATE_FILTER = { from: "", to: "" };
+// The sessions the sidebar currently lists, after every filter and the
+// search box; the prompt export acts on exactly this set.
+let VISIBLE_SESSIONS = [];
 // Parent session file keys whose linked subagent subtrees are hidden.
 // Kept outside renderSidebar so live polling does not reopen collapsed groups.
 const COLLAPSED_SUBAGENT_PARENTS = new Set();
@@ -411,6 +424,7 @@ async function loadSessions() {
   SESSIONS = data.sessions || [];
   SESSIONS_LOADED = true;
   MICA_STATUS = data.mica || { enabled: false };
+  contentSearch.setStatus(data.search);
   renderSetupBanner(data.setup);
   LAST_SIG = sessionsSignature(SESSIONS);
   buildFilters();
@@ -594,8 +608,46 @@ function makeDateDropdown(onChange) {
   });
   panel.append(clear);
 
+  // Lives here because this panel is where "last week" gets chosen: pick a
+  // range, then copy every prompt you typed in it (across the listed sessions).
+  if (!STANDALONE) {
+    panel.append(el("button", {
+      class: "dd-clear dd-copy-prompts",
+      onclick: copyPromptsMarkdown,
+      title: "Copy every prompt you typed in the sessions listed below, as Markdown grouped by session",
+    }, "Copy my prompts as Markdown"));
+  }
+
   updateCount();
   return wrap;
+}
+
+// Copy the user prompts of every listed session (sub-agents excluded on the
+// server) to the clipboard as one Markdown document, honoring the date range.
+async function copyPromptsMarkdown(e) {
+  const button = e.currentTarget;
+  const original = button.textContent;
+  if (button.dataset.busy === "1") return;
+  button.dataset.busy = "1";
+  button.textContent = "Collecting…";
+  try {
+    const files = VISIBLE_SESSIONS.filter((s) => !s.is_subagent).map((s) => s.file);
+    const res = await fetch("/api/prompts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files, from: DATE_FILTER.from, to: DATE_FILTER.to }),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
+    await writeClipboard(payload.markdown || "");
+    const n = payload.prompts || 0;
+    flashLabel(button, n ? `Copied ${n} prompt${n === 1 ? "" : "s"}` : "No prompts in range", 1600, original);
+  } catch (error) {
+    button.title = "Could not copy prompts: " + String(error);
+    flashLabel(button, "Copy failed", 1600, original);
+  } finally {
+    delete button.dataset.busy;
+  }
 }
 
 // The dropdowns' option sets. Rebuilding the dropdowns closes any open panel,
@@ -702,10 +754,21 @@ function buildFilters() {
   host.append(makeDateDropdown(() => renderSidebar($("#search").value)));
 }
 
+// Keep these search-only rules in sync with common.normalize_search_text().
+function normalizeSearchText(value) {
+  const fold = (text) => text
+    .replace(/[‘’‚‛′‵ʼ]/g, "'")
+    .replace(/[“”„‟″‶«»]/g, '"')
+    .replace(/[‐‑‒–—―−]/g, "-")
+    .replace(/[\u00ad\u200b\u200c\u200d\u2060\ufeff]/g, "");
+  return fold(fold(value || "").normalize("NFKC")).toLowerCase()
+    .replace(/[\s\u0085\u001c-\u001f]+/g, " ").trim();
+}
+
 function renderSidebar(query) {
   const list = $("#session-list");
   list.innerHTML = "";
-  const q = query.trim().toLowerCase();
+  const q = normalizeSearchText(query);
 
   // Run mode drills down model → domain: don't dump every run at once. Until the
   // reader picks a Model (or narrows another way / searches), show a prompt.
@@ -743,11 +806,11 @@ function renderSidebar(query) {
       if (DATE_FILTER.to && day > DATE_FILTER.to) return false;
     }
     if (!q) return true;
-    const metaHit = (
+    const metaHit = normalizeSearchText(
       s.title + " " + (s.original_title || "") + " " + (s.ai_title || "") + " " +
       (s.cwd || "") + " " + s.id + " " + s.agent
-    ).toLowerCase().includes(q);
-    const contentHit = CONTENT_MATCHES && CONTENT_MATCHES.has(s.file);
+    ).includes(q);
+    const contentHit = contentSearch.has(s.file);
     return metaHit || contentHit;
   };
   const matches = SESSIONS.filter(
@@ -758,7 +821,7 @@ function renderSidebar(query) {
   // server's newest-first ordering.
   if (q) {
     const scoreOf = (s) => {
-      const cm = CONTENT_MATCHES && CONTENT_MATCHES.get(s.file);
+      const cm = contentSearch.get(s.file);
       return cm ? cm.score : 0.5; // metaHit-only (e.g. id match) sits below content hits
     };
     matches.sort((a, b) => (scoreOf(b) - scoreOf(a)) || ((b.mtime || 0) - (a.mtime || 0)));
@@ -781,6 +844,8 @@ function renderSidebar(query) {
     chip.hidden = n === 0 && a !== "all" && a !== AGENT_FILTER;
   }
 
+  VISIBLE_SESSIONS = matches;
+  renderSearchStatus();
   const matchedByFile = new Map(matches.map((s) => [s.file, s]));
   const subagentCounts = new Map();
   for (const s of matches) {
@@ -878,8 +943,8 @@ function renderSidebar(query) {
           : null,
         s.model ? el("span", { class: "badge" }, shortModel(s.model)) : null
       ),
-      CONTENT_MATCHES && CONTENT_MATCHES.has(s.file)
-        ? el("div", { class: "session-snippet" }, CONTENT_MATCHES.get(s.file).snippet)
+      contentSearch.has(s.file)
+        ? el("div", { class: "session-snippet" }, contentSearch.get(s.file).snippet)
         : null,
       el(
         "div",
@@ -1067,7 +1132,7 @@ async function renameSession(data) {
     const summary = SESSIONS.find((s) => s.file === file);
     if (summary) Object.assign(summary, result);
     LAST_SIG = sessionsSignature(SESSIONS);
-    await runSearch($("#search").value);
+    await contentSearch.run($("#search").value);
     markActive();
     if (CURRENT_FILE === file) await renderTranscript(data, { live: true });
   } catch (e) {
@@ -2027,8 +2092,18 @@ function renderTool(b) {
     bodyKids.push(el("div", { class: "tool-section-label muted" }, "No result recorded"));
   }
 
+  // Claude's Bash (and a few other tools) carry a human-written `description`.
+  // Show it beside the raw command so a collapsed call reads as both intent and
+  // action. Task/Agent already use the description as their summary.
+  const desc = b.input && typeof b.input.description === "string" ? b.input.description.trim() : "";
+  const showDesc = desc && !fmt.summary.includes(desc);
+
   return toolShell(name, isErr, [
-    el("span", { class: "tool-summary", title: fmt.summary }, fmt.summary),
+    showDesc
+      ? el("span", { class: "tool-stack" },
+          el("span", { class: "tool-desc", title: desc }, desc),
+          el("span", { class: "tool-summary", title: fmt.summary }, fmt.summary))
+      : el("span", { class: "tool-summary", title: fmt.summary }, fmt.summary),
     callerLabel(b.caller) ? el("span", { class: "tool-caller" }, callerLabel(b.caller)) : null,
   ], bodyKids);
 }
@@ -2347,37 +2422,129 @@ function oneLineJson(obj) {
   return `${k}: ${String(v).slice(0, 120)}`;
 }
 
-// ---------- search / filter wiring ----------
-// Fetch content matches from the server, then re-render. Title/cwd/id matching
-// still happens instantly client-side in renderSidebar; this adds full-text.
-let searchSeq = 0;
-async function runSearch(query) {
-  const q = (query || "").trim();
-  if (!q) {
-    CONTENT_MATCHES = null;
-    renderSidebar(query);
-    return;
+// ---------- content search ----------
+// One owner for full-text search: the query and its debounce, request
+// ordering (only the latest request's response counts), the results, the
+// server index's status, and whether the results are still current.
+// Title/cwd/id matching happens instantly client-side in renderSidebar; this
+// adds content matches. The DOM stays outside: `onChange(query)` re-renders.
+function createContentSearch({ request, sessions, onChange, debounceMs = 180 }) {
+  let matches = null;  // file -> {snippet, score}; null when no content search is active
+  let status = null;   // {state: building|ready|error, indexed, total, generation, error}
+  let inFlight = false, failed = false;
+  let seq = 0, timer = 0;
+  let resultsKey = ""; // keyFor() when the request behind `matches` started
+
+  // Everything content results depend on: the query, the indexed content's
+  // generation, and every session's titles, which are scored too.
+  const keyFor = (query) => JSON.stringify([
+    normalizeSearchText(query), status ? status.generation : "",
+    sessions().map((s) => [s.file, s.custom_title || "", s.original_title || "",
+                           s.claude_title || "", s.ai_title || ""]),
+  ]);
+
+  // `quiet` refreshes (the index moved on) don't flash "Searching…".
+  async function run(query, { quiet = false } = {}) {
+    clearTimeout(timer);
+    const mine = ++seq;
+    const q = (query || "").trim();
+    if (!q) {
+      matches = null;
+      inFlight = failed = false;
+      resultsKey = "";
+      onChange(query);
+      return;
+    }
+    // Taken before the scan: the response's status can describe a newer
+    // index than its results saw, and an older key makes polling catch up.
+    const key = keyFor(q);
+    if (!quiet) inFlight = true;
+    onChange(query); // instant title/cwd feedback while the request runs
+    try {
+      const data = await request(q);
+      if (mine !== seq) return; // a newer search superseded this one
+      if (data.search) status = data.search;
+      // Another tab's search canceled this one on the server: drop these
+      // (possibly older) matches; the cleared key makes the next poll retry.
+      if (data.superseded) {
+        matches = null;
+        resultsKey = "";
+        return;
+      }
+      matches = new Map((data.matches || []).map((m) => [m.file, { snippet: m.snippet, score: m.score }]));
+      resultsKey = key;
+      failed = false;
+    } catch (e) {
+      if (mine !== seq) return;
+      matches = new Map();
+      resultsKey = "";
+      failed = true;
+    } finally {
+      if (mine === seq) {
+        inFlight = false;
+        onChange(query);
+      }
+    }
   }
-  const seq = ++searchSeq;
-  renderSidebar(query); // instant feedback on title/cwd while content search is in flight
-  try {
-    const res = await fetch("/api/search?q=" + encodeURIComponent(q));
-    const data = await res.json();
-    if (seq !== searchSeq) return; // a newer search superseded this one
-    CONTENT_MATCHES = new Map((data.matches || []).map((m) => [m.file, { snippet: m.snippet, score: m.score }]));
-  } catch (e) {
-    if (seq !== searchSeq) return;
-    CONTENT_MATCHES = new Map();
-  }
-  renderSidebar(query);
+
+  return {
+    run,
+    // Typing: search once the query has been still for a moment.
+    type(query) {
+      clearTimeout(timer);
+      timer = setTimeout(() => run(query), debounceMs);
+    },
+    setStatus(next) { status = next || null; },
+    // An open query whose results predate the index or a title change.
+    isStale(query) { return !!(query || "").trim() && keyFor(query) !== resultsKey; },
+    has(file) { return !!matches && matches.has(file); },
+    get(file) { return matches ? matches.get(file) : undefined; },
+    get matches() { return matches; },
+    get status() { return status; },
+    get inFlight() { return inFlight; },
+    // What the line under the search box says: {text, progress (0-1, or
+    // null for no bar), error}. Empty text hides the line.
+    statusText(query, visibleCount) {
+      const q = (query || "").trim();
+      const building = !!status && status.state === "building";
+      const parts = [];
+      if (status && status.state === "error") parts.push("Search index error: " + (status.error || "unknown"));
+      if (q) {
+        if (inFlight) parts.push("Searching…");
+        else if (failed) parts.push("Search failed; showing title matches only");
+        else if (matches) parts.push(`${visibleCount} matching session${visibleCount === 1 ? "" : "s"}`);
+      }
+      if (building) {
+        parts.push(`indexing transcripts for search: ${status.indexed} of ${status.total}` +
+          (q ? ", more may appear" : ""));
+      }
+      const text = parts.join(" · ");
+      return {
+        text: text.charAt(0).toUpperCase() + text.slice(1),
+        progress: building ? (status.total ? status.indexed / status.total : 0) : null,
+        error: (!!status && status.state === "error") || (!!q && failed),
+      };
+    },
+  };
 }
 
-let searchTimer;
-$("#search").addEventListener("input", (e) => {
-  clearTimeout(searchTimer);
-  const v = e.target.value;
-  searchTimer = setTimeout(() => runSearch(v), 180);
-});
+function renderSearchStatus() {
+  const box = $("#search-status");
+  if (!box || STANDALONE) return;
+  const { text, progress, error } = contentSearch.statusText($("#search").value, VISIBLE_SESSIONS.length);
+  box.hidden = !text;
+  box.classList.toggle("search-status-error", error);
+  if (!text) return;
+  const fill = el("div", { class: "search-progress-fill" });
+  if (progress !== null) fill.style.width = 100 * progress + "%";
+  // replaceChildren (unlike el) would render a null child as the text "null".
+  box.replaceChildren(...[
+    el("span", {}, text),
+    progress !== null ? el("div", { class: "search-progress", "aria-hidden": "true" }, fill) : null,
+  ].filter(Boolean));
+}
+
+$("#search").addEventListener("input", (e) => contentSearch.type(e.target.value));
 
 $$("#filter-row .filter-chip").forEach((chip) => {
   chip.addEventListener("click", () => {
@@ -2395,10 +2562,14 @@ function markActive() {
 
 // Rebuild the sidebar from a fresh SESSIONS list without disturbing the
 // reader: keep the sidebar's own scroll offset and re-mark the active session.
+// An open search runs again only when its results could differ; transcripts
+// being written change the list every poll, but not the index that often.
 async function refreshSidebar() {
   const listEl = $("#session-list");
   const sTop = listEl.scrollTop;
-  await runSearch($("#search").value); // re-run content search against the fresh set
+  const query = $("#search").value;
+  if (contentSearch.isStale(query)) await contentSearch.run(query, { quiet: true });
+  else renderSidebar(query);
   listEl.scrollTop = sTop;
   markActive();
 }
@@ -2721,7 +2892,7 @@ function fillMicaBanner(box, lock, r, data) {
   box.replaceChildren(...kids.filter(Boolean));
 }
 
-// ---------- live polling (always on) ----------
+// ---------- live polling ----------
 // Real transcript files get a fast, tiny stat request. The full session list
 // remains on a slower loop for sidebar changes and synthetic Cursor sessions.
 function supportsFastTranscriptPoll(file) {
@@ -2739,9 +2910,13 @@ async function pollOpenTranscript() {
     if (
       CURRENT_FILE === file && state.supported &&
       (state.mtime || 0) > LAST_RENDERED_MTIME
-    ) await refreshOpenTranscript(state.mtime);
+    ) {
+      await refreshOpenTranscript(state.mtime);
+      return true;
+    }
   } catch (e) { /* transient; try again next poll */ }
   finally { transcriptStatePolling = false; }
+  return false;
 }
 
 let sidebarPolling = false;
@@ -2755,10 +2930,13 @@ async function pollSidebar() {
       const body = await res.json();
       next = body.sessions || [];
       MICA_STATUS = body.mica || { enabled: false };
+      contentSearch.setStatus(body.search);
       renderSetupBanner(body.setup);
-    } catch (e) { return; } // server momentarily unreachable; retry next tick
+    } catch (e) { return false; } // server momentarily unreachable; retry next tick
     const sig = sessionsSignature(next);
-    if (sig !== LAST_SIG) {
+    if (sig === LAST_SIG && contentSearch.isStale($("#search").value)) {
+      await refreshSidebar(); // the index caught up: newly indexed content may match
+    } else if (sig !== LAST_SIG) {
       LAST_SIG = sig;
       SESSIONS = next;
       // A session in a new project or on a new model must show up in the
@@ -2770,6 +2948,7 @@ async function pollSidebar() {
           MICA_COMPARE.sig !== micaSig(CURRENT_FILE)) refreshMicaBanner();
     }
     renderMicaStatus();
+    renderSearchStatus(); // indexing progress moves even when the list doesn't
     // Synthetic Cursor sessions have no standalone file to stat, so retain
     // mtime detection here. Title changes for every source also flow here.
     if (CURRENT_FILE) {
@@ -2778,15 +2957,67 @@ async function pollSidebar() {
         (!supportsFastTranscriptPoll(CURRENT_FILE) &&
           (cur.mtime || 0) > LAST_RENDERED_MTIME) ||
         (cur.title || "") !== LAST_RENDERED_TITLE
-      )) await refreshOpenTranscript();
+      )) {
+        await refreshOpenTranscript();
+        return true;
+      }
     }
+    return false;
   } finally {
     sidebarPolling = false;
   }
 }
+
+// A poll returns true when it refreshed the open transcript, which counts as
+// activity. Each poller is a setTimeout chain rather than a setInterval, so
+// its next delay can follow the idle state and a hidden tab stops polling
+// entirely (background tabs otherwise keep polling, only throttled).
+let LAST_ACTIVITY = Date.now();
+const POLLERS = [];
+const isIdle = () => Date.now() - LAST_ACTIVITY > IDLE_AFTER_MS;
+
+function startPoller(poll, activeMs, idleMs) {
+  let timer = 0;
+  let running = false;
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = document.hidden ? 0 : setTimeout(run, isIdle() ? idleMs : activeMs);
+  };
+  async function run() {
+    clearTimeout(timer);
+    if (document.hidden || running) return;
+    running = true;
+    try {
+      if (await poll()) LAST_ACTIVITY = Date.now();
+    } catch (e) {
+      console.warn("Live refresh failed; retrying on the next poll.", e);
+    } finally {
+      running = false;
+      schedule();
+    }
+  }
+  POLLERS.push(run);
+  schedule();
+}
+
+function noteActivity() {
+  const wasIdle = isIdle();
+  LAST_ACTIVITY = Date.now();
+  if (wasIdle) POLLERS.forEach((run) => run()); // catch up right away
+}
+
+function onVisibilityChange() {
+  if (document.hidden) return; // the next tick stops without making a request
+  LAST_ACTIVITY = Date.now();
+  POLLERS.forEach((run) => run()); // restart, and show what changed meanwhile
+}
+
 if (!STANDALONE) {
-  setInterval(pollOpenTranscript, TRANSCRIPT_POLL_MS);
-  setInterval(pollSidebar, SIDEBAR_POLL_MS);
+  startPoller(pollOpenTranscript, TRANSCRIPT_POLL_MS, TRANSCRIPT_IDLE_POLL_MS);
+  startPoller(pollSidebar, SIDEBAR_POLL_MS, SIDEBAR_IDLE_POLL_MS);
+  for (const type of ["pointerdown", "pointermove", "keydown", "wheel", "focus"])
+    window.addEventListener(type, noteActivity, { passive: true, capture: true });
+  document.addEventListener("visibilitychange", onVisibilityChange);
 }
 
 document.addEventListener("keydown", (e) => {

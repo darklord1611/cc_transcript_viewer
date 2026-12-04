@@ -7,6 +7,7 @@ from pathlib import Path
 
 import claude_parser as claude
 import runs
+import catalog
 import server
 
 
@@ -120,9 +121,9 @@ class RunsModeTest(unittest.TestCase):
     def test_reads_confined_to_runs_dir(self):
         with tempfile.TemporaryDirectory() as outside:
             stray = _mk(Path(outside) / "x.jsonl", "stray")
-            self.assertIsNone(server.load_session(str(stray)))
+            self.assertIsNone(catalog.load_session(str(stray)))
             with self.assertRaises(PermissionError):
-                server.resolve_transcript_file(str(stray))
+                catalog.resolve_transcript_file(str(stray))
 
 
 if __name__ == "__main__":

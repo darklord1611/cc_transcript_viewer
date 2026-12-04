@@ -7,6 +7,7 @@ from pathlib import Path
 
 import claude_parser as claude
 import mirror
+import catalog
 import server
 from tests.fixture_builders import _write_fixture_session
 
@@ -50,7 +51,7 @@ class MirrorModeTest(unittest.TestCase):
     def test_session_loads_and_stays_tagged(self):
         sessions = server.list_sessions()
         red = next(s for s in sessions if s.get("team") == "red")
-        data = server.load_session(red["file"])
+        data = catalog.load_session(red["file"])
         self.assertIsNotNone(data)
         self.assertEqual(data["team"], "red")
         self.assertEqual(data["pod"], "pod-red")
@@ -59,9 +60,9 @@ class MirrorModeTest(unittest.TestCase):
         # A real transcript outside every pod tree must be rejected in mirror mode.
         with tempfile.TemporaryDirectory() as outside:
             stray = _write_fixture_session(Path(outside))
-            self.assertIsNone(server.load_session(str(stray)))
+            self.assertIsNone(catalog.load_session(str(stray)))
             with self.assertRaises(PermissionError):
-                server.resolve_transcript_file(str(stray))
+                catalog.resolve_transcript_file(str(stray))
 
     def test_staging_dotdir_is_not_a_pod(self):
         # The collector's .staging scratch area must never be listed as a pod.

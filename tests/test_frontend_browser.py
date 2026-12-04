@@ -173,6 +173,341 @@ class StandaloneBrowserJourneyTests(unittest.TestCase):
             "regressionVisible", "sourceFailureVisible", "rowTagged", "gapExplained", "cleanLockHidden",
         ), True))
 
+    def test_search_status_shows_indexing_progress_and_refreshes_only_when_needed(self):
+        """The line under the search box reports indexing progress and match
+        counts; an open search re-runs when the index moves on, but not when
+        only a transcript's mtime changes."""
+        base = codex.session_summary(FIXTURE)
+        alpha = dict(base, file="/fixture/alpha.jsonl", id="alpha", title="Alpha")
+        beta = dict(base, file="/fixture/beta.jsonl", id="beta", title="Beta")
+
+        rendered = (export_html.STATIC_DIR / "index.html").read_text()
+        rendered = re.sub(r'<script\b[^>]*\bsrc="https://[^"]+"[^>]*></script>', "", rendered)
+        rendered = re.sub(r'<link\b[^>]*\bhref="https://[^"]+"[^>]*>', "", rendered)
+        rendered = rendered.replace(export_html.STYLE_LINK,
+                                    "<style>" + (export_html.STATIC_DIR / "style.css").read_text() + "</style>")
+        mocked_api = """<script>
+          localStorage.clear();
+          window.__api = {
+            sessions: [__ALPHA__, __BETA__],
+            search: {state: 'building', indexed: 1, total: 2, generation: 1, error: null},
+            matches: [{file: '/fixture/alpha.jsonl', snippet: 'needle in alpha', score: 1}],
+            searches: 0,
+          };
+          const reply = (body) => ({json: async () => body});
+          window.fetch = async (url) => {
+            const api = window.__api;
+            if (url.startsWith('/api/sessions')) return reply({sessions: api.sessions, search: api.search,
+              mica: {enabled: false}, setup: {issues: []}});
+            if (url.startsWith('/api/search')) {
+              api.searches++;
+              return reply({matches: api.matches, search: api.search});
+            }
+            return reply({});
+          };
+        </script>""".replace("__ALPHA__", json.dumps(alpha)).replace("__BETA__", json.dumps(beta))
+        rendered = rendered.replace(export_html.APP_SCRIPT, mocked_api + "<script>\n" +
+                                    (export_html.STATIC_DIR / "app.js").read_text() + "\n</script>")
+        probe = """<script>
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const poll = () => sleep(1100);
+          const status = () => {
+            const box = document.querySelector('#search-status');
+            return box.hidden ? '' : box.textContent;
+          };
+          (async () => {
+            const result = {};
+            const api = window.__api;
+            await sleep(100);
+            result.idle = status();
+            result.progressBar = !!document.querySelector('#search-status .search-progress');
+            const box = document.querySelector('#search');
+            box.value = 'needle';
+            box.dispatchEvent(new Event('input'));
+            await sleep(400);
+            result.partial = status();
+            result.searchesAfterTyping = api.searches;
+            api.search = {state: 'ready', indexed: 2, total: 2, generation: 2, error: null};
+            api.matches = [...api.matches, {file: '/fixture/beta.jsonl', snippet: 'needle in beta', score: 1}];
+            await poll();
+            result.complete = status();
+            result.searchesAfterIndexing = api.searches;
+            api.sessions = api.sessions.map((s) => ({...s, mtime: s.mtime + 10}));
+            await poll();
+            result.searchesAfterMtimeOnly = api.searches;
+            api.sessions = api.sessions.map((s) => s.id === 'beta' ? {...s, custom_title: 'Renamed'} : s);
+            await poll();
+            result.searchesAfterRename = api.searches;
+            document.body.setAttribute('data-test-probe', encodeURIComponent(JSON.stringify(result)));
+          })();
+        </script>"""
+        rendered = rendered.replace("</body>", probe + "\n</body>", 1)
+        result = self.probe_page(rendered, budget_ms=8000)
+        self.assertEqual(result, {
+            "idle": "Indexing transcripts for search: 1 of 2",
+            "progressBar": True,
+            "partial": "1 matching session · indexing transcripts for search: 1 of 2, more may appear",
+            "searchesAfterTyping": 1,
+            "complete": "2 matching sessions",
+            "searchesAfterIndexing": 2,
+            "searchesAfterMtimeOnly": 2,
+            "searchesAfterRename": 3,
+        })
+
+    def test_search_retries_when_the_index_finishes_during_a_request(self):
+        result = self.probe_search_script("""
+          let searches = 0;
+          contentSearch.setStatus({...ready, state: 'building', indexed: 1, generation: 1});
+          window.fetch = async (url) => {
+            if (url.startsWith('/api/sessions')) return reply({sessions: SESSIONS, search: ready});
+            // The scan saw only one document, but indexing finished before
+            // the response status was collected. The next scan sees both.
+            searches++;
+            return reply({matches: searches === 1 ? [hit(one)] : [hit(one), hit(two)], search: ready});
+          };
+          input.value = 'needle';
+          await contentSearch.run(input.value);
+          const partial = VISIBLE_SESSIONS.map(s => s.id);
+          await pollSidebar();
+          const complete = VISIBLE_SESSIONS.map(s => s.id);
+          await pollSidebar();
+          return {partial, complete, searches};
+        """)
+        self.assertEqual(result, {"partial": ["one"], "complete": ["one", "two"], "searches": 2})
+
+    def test_a_superseded_query_is_retried_and_clearing_discards_pending_results(self):
+        result = self.probe_search_script("""
+          let searches = 0;
+          window.fetch = async (url) => {
+            if (url.startsWith('/api/sessions')) return reply({sessions: SESSIONS, search: ready});
+            searches++;
+            if (searches === 2) return reply({superseded: true, matches: [], search: ready});
+            return reply({matches: [hit(searches === 1 ? one : two)], search: ready});
+          };
+          input.value = 'oldword';
+          await contentSearch.run(input.value);
+          const old = VISIBLE_SESSIONS.map(s => s.id);
+          input.value = 'newword';
+          await contentSearch.run(input.value);
+          const canceled = VISIBLE_SESSIONS.map(s => s.id);
+          const inFlightAfterCancel = contentSearch.inFlight;
+          await pollSidebar();
+          const retried = VISIBLE_SESSIONS.map(s => s.id);
+
+          let finish;
+          window.fetch = () => new Promise(resolve => { finish = resolve; });
+          const pending = contentSearch.run('anotherword');
+          input.value = '';
+          await contentSearch.run(input.value);
+          finish(reply({matches: [hit(two)], search: ready}));
+          await pending;
+          return {old, canceled, retried, searches, inFlightAfterCancel,
+                  cleared: contentSearch.matches === null, visibleAfterClear: VISIBLE_SESSIONS.length};
+        """)
+        self.assertEqual(result, {
+            "old": ["one"], "canceled": [], "retried": ["two"], "searches": 3,
+            "inFlightAfterCancel": False, "cleared": True, "visibleAfterClear": 2,
+        })
+
+    def test_a_search_controller_keeps_only_the_latest_response(self):
+        """createContentSearch on its own, with a scripted server: an older
+        response that arrives last is dropped, and statusText follows."""
+        result = self.probe_search_script("""
+          const pending = [];
+          const changes = [];
+          const search = createContentSearch({
+            request: () => new Promise((resolve) => pending.push(resolve)),
+            sessions: () => SESSIONS,
+            onChange: (q) => changes.push(q),
+          });
+          search.setStatus({...ready, state: 'building', indexed: 1});
+          const first = search.run('first');
+          const second = search.run('second');
+          const whileWaiting = search.statusText('second', 0).text;
+          pending[1]({matches: [hit(two)], search: ready});
+          await second;
+          pending[0]({matches: [hit(one)], search: ready});
+          await first;
+          return {
+            whileWaiting,
+            kept: [...search.matches.keys()],
+            fresh: !search.isStale('second'),
+            staleForAnotherQuery: search.isStale('third'),
+            done: search.statusText('second', 1),
+            changes,
+          };
+        """)
+        self.assertEqual(result, {
+            "whileWaiting": "Searching… · indexing transcripts for search: 1 of 2, more may appear",
+            "kept": ["/fixture/two.jsonl"],
+            "fresh": True,
+            "staleForAnotherQuery": True,
+            "done": {"text": "1 matching session", "progress": None, "error": False},
+            "changes": ["first", "second", "second"],
+        })
+
+    def probe_search_script(self, script):
+        """Exercise the real search and polling code with scripted responses.
+
+        Standalone mode keeps automatic timers out of these tests; the probe
+        calls the same poll functions explicitly to control response ordering.
+        """
+        rendered = export_html.build_standalone_html(codex.parse_session(FIXTURE))
+        rendered = re.sub(r'<script\b[^>]*\bsrc="https://[^"]+"[^>]*></script>', "", rendered)
+        rendered = re.sub(r'<link\b[^>]*\bhref="https://[^"]+"[^>]*>', "", rendered)
+        base = codex.session_summary(FIXTURE)
+        one = dict(base, file="/fixture/one.jsonl", id="one", title="First session")
+        two = dict(base, file="/fixture/two.jsonl", id="two", title="Second session")
+        probe = """<script>
+          (async () => {
+            const one = __ONE__, two = __TWO__;
+            SESSIONS = [one, two];
+            CURRENT_FILE = null;
+            LAST_SIG = sessionsSignature(SESSIONS);
+            const ready = {state: 'ready', indexed: 2, total: 2, generation: 2, error: null};
+            contentSearch.setStatus(ready);
+            const input = document.querySelector('#search');
+            const hit = s => ({file: s.file, snippet: 'content match', score: 1});
+            const reply = body => ({json: async () => body});
+            let result;
+            try {
+              result = await (async () => { __SCRIPT__ })();
+            } catch (error) {
+              result = {error: String(error)};
+            }
+            document.body.setAttribute('data-test-probe', encodeURIComponent(JSON.stringify(result)));
+          })();
+        </script>""".replace("__ONE__", json.dumps(one)).replace("__TWO__", json.dumps(two))
+        probe = probe.replace("__SCRIPT__", script)
+        rendered = rendered.replace("</body>", probe + "\n</body>", 1)
+        return self.probe_page(rendered)
+
+    def test_search_normalization_and_sidebar_metadata(self):
+        cases = json.loads((Path(__file__).parent / "fixtures/search_normalization.json").read_text())
+        rendered = export_html.build_standalone_html(codex.parse_session(FIXTURE))
+        rendered = re.sub(r'<script\b[^>]*\bsrc="https://[^"]+"[^>]*></script>', "", rendered)
+        rendered = re.sub(r'<link\b[^>]*\bhref="https://[^"]+"[^>]*>', "", rendered)
+        summary = dict(codex.session_summary(FIXTURE), title="Ada's oﬃce", cwd="/tmp/Ｆｏｌｄｅｒ")
+        probe = """<script>
+          SESSIONS = [__SUMMARY__];
+          const counts = ["Ada’s office", "/tmp/Folder"].map((query) => {
+            renderSidebar(query);
+            return VISIBLE_SESSIONS.length;
+          });
+          document.body.setAttribute("data-test-probe", encodeURIComponent(JSON.stringify({
+            normalized: __CASES__.map(([source]) => normalizeSearchText(source)),
+            counts,
+          })));
+        </script>""".replace("__SUMMARY__", json.dumps(summary)).replace("__CASES__", json.dumps(cases))
+        rendered = rendered.replace("</body>", probe + "\n</body>", 1)
+        result = self.probe_page(rendered)
+        self.assertEqual(result["normalized"], [expected for _, expected in cases])
+        self.assertEqual(result["counts"], [1, 1])
+
+    def test_polling_recovers_and_handles_visibility_and_idle_transitions(self):
+        rendered = export_html.build_standalone_html(codex.parse_session(FIXTURE))
+        rendered = re.sub(r'<script\b[^>]*\bsrc="https://[^"]+"[^>]*></script>', "", rendered)
+        rendered = re.sub(r'<link\b[^>]*\bhref="https://[^"]+"[^>]*>', "", rendered)
+        probe = """<script>
+          (async () => {
+            const result = {};
+            const realSetTimeout = window.setTimeout;
+            const realClearTimeout = window.clearTimeout;
+            const realNow = Date.now;
+            const realWarn = console.warn;
+            const timers = new Map();
+            let now = 0, nextId = 0, hidden = false, warnings = 0;
+            window.setTimeout = (fn, delay) => {
+              const id = ++nextId;
+              timers.set(id, {fn, delay});
+              return id;
+            };
+            window.clearTimeout = (id) => timers.delete(id);
+            Date.now = () => now;
+            console.warn = () => warnings++;
+            Object.defineProperty(document, 'hidden', {configurable: true, get: () => hidden});
+            const tick = async () => {
+              const [id, {fn}] = timers.entries().next().value;
+              timers.delete(id);
+              await fn();
+            };
+            const delay = () => [...timers.values()][0]?.delay;
+            const reset = () => {
+              POLLERS.length = 0;
+              timers.clear();
+              LAST_ACTIVITY = now;
+            };
+            try {
+              reset();
+              let calls = 0;
+              startPoller(async () => {
+                calls++;
+                if (calls === 1) throw new Error('temporary render failure');
+                return false;
+              }, 300, 2000);
+              await tick();
+              result.errorRescheduled = timers.size === 1 && delay() === 300 && warnings === 1;
+              await tick();
+              result.recovered = calls === 2 && timers.size === 1;
+
+              hidden = true;
+              await tick();
+              result.hiddenStops = calls === 2 && timers.size === 0;
+              hidden = false;
+              onVisibilityChange();
+              await Promise.resolve();
+              result.visibleRestarts = calls === 3 && timers.size === 1;
+
+              reset();
+              let finish;
+              calls = 0;
+              startPoller(() => {
+                calls++;
+                return new Promise((resolve) => { finish = resolve; });
+              }, 300, 2000);
+              const pending = tick();
+              hidden = true;
+              onVisibilityChange();
+              hidden = false;
+              onVisibilityChange();
+              result.noOverlap = calls === 1 && timers.size === 0;
+              finish(false);
+              await pending;
+              result.oneTimerAfterWake = timers.size === 1;
+
+              reset();
+              let changed = false;
+              startPoller(async () => changed, 300, 2000);
+              now += IDLE_AFTER_MS + 1;
+              await tick();
+              result.idleSlows = delay() === 2000;
+              noteActivity();
+              await Promise.resolve();
+              result.inputSpeedsUp = delay() === 300;
+              now += IDLE_AFTER_MS + 1;
+              changed = true;
+              await tick();
+              result.changeSpeedsUp = delay() === 300 && LAST_ACTIVITY === now;
+            } catch (error) {
+              result.error = String(error);
+            } finally {
+              reset();
+              window.setTimeout = realSetTimeout;
+              window.clearTimeout = realClearTimeout;
+              Date.now = realNow;
+              console.warn = realWarn;
+              delete document.hidden;
+            }
+            document.body.setAttribute('data-test-probe', encodeURIComponent(JSON.stringify(result)));
+          })();
+        </script>"""
+        rendered = rendered.replace("</body>", probe + "\n</body>", 1)
+        result = self.probe_page(rendered)
+        self.assertEqual(result, dict.fromkeys((
+            "errorRescheduled", "recovered", "hiddenStops", "visibleRestarts", "noOverlap",
+            "oneTimerAfterWake", "idleSlows", "inputSpeedsUp", "changeSpeedsUp",
+        ), True))
+
     def probe_page(self, rendered, budget_ms=1000):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

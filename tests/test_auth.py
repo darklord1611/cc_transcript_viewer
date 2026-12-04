@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import claude_parser as claude
+import catalog
 import server
 from tests.fixture_builders import _write_fixture_session
 
@@ -25,9 +26,9 @@ class AuthTest(unittest.TestCase):
         cls.projects_dir.mkdir()
         cls.fixture = _write_fixture_session(cls.projects_dir)
         claude.configure(cls.projects_dir)
-        server.CUSTOM_NAMES_FILE = tmp / "viewer" / "names.json"
-        cls._old_cache = server.CACHE_FILE
-        server.CACHE_FILE = tmp / "cache" / "summaries.json"
+        catalog.CUSTOM_NAMES_FILE = tmp / "viewer" / "names.json"
+        cls._old_cache = catalog.CACHE_FILE
+        catalog.CACHE_FILE = tmp / "cache" / "summaries.json"
         # Token on, but keep the loopback Host guard off so these tests isolate
         # auth (Host-header behaviour is covered in test_security).
         cls._old_host_check = server.HOST_CHECK
@@ -46,7 +47,7 @@ class AuthTest(unittest.TestCase):
         cls.thread.join(timeout=5)
         server.AUTH_TOKEN = None
         server.HOST_CHECK = cls._old_host_check
-        server.CACHE_FILE = cls._old_cache
+        catalog.CACHE_FILE = cls._old_cache
         cls._tmp.cleanup()
 
     def req(self, path: str, headers: dict | None = None):

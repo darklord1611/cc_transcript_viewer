@@ -212,7 +212,7 @@ def _tag(s: dict, *, run: str, round_label: str, role: str, parent_file: str | N
 
 def collect() -> list[dict]:
     """Sessions for every run, emitted parent-then-children so the sidebar nests
-    them directly (server.list_sessions keeps this order in run mode)."""
+    them directly (catalog.list_sessions keeps this order in run mode)."""
     out: list[dict] = []
     with _LOCK:
         for round_dir in _round_dirs():

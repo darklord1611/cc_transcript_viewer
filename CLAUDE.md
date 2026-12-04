@@ -43,7 +43,7 @@ three parsers and dispatches to them:
   reconstructs `edit_file` diffs from `composer.content.*` snapshots.
 
 Each parser exposes the same surface: `configure(path)`, `list_sessions()`, `session_summary(path)`,
-`parse_session(path)`. `server.py:load_session` picks the parser by which transcript root the id
+`parse_session(path)`. `catalog.py:load_session` picks the parser by which transcript root the id
 falls under (or the `cursordb:` scheme).
 
 Two supporting modules:
@@ -183,7 +183,7 @@ Frontend adds **Round** + **Run** filters and round/role/status/LOST badges.
 - **`runs.py`** is the viewer glue: enumerate `run<N>/` dirs (plus named controls like
   `overt`, sorted after the numbered runs), parse each transcript with claude_parser,
   and tag `run`/`team`/`role`, linking blue/green as children of the red parent.
-  `server.list_sessions` keeps run mode's parent-then-children order (no mtime regroup);
+  `catalog.list_sessions` keeps run mode's parent-then-children order (no mtime regroup);
   reads are confined to `runs_mirror` via `runs.owns()`. Frontend adds a **Run** filter
   and run/role/LOST badges. `test_runs.py` covers nesting, tagging, order, confinement.
 
